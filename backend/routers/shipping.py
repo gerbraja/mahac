@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import List, Optional
 from sqlalchemy.orm import Session
 from backend.database.connection import get_db
@@ -10,12 +10,12 @@ router = APIRouter()
 
 class CartItem(BaseModel):
     product_id: int
-    quantity: int
+    quantity: int = Field(..., gt=0, le=500)
 
 class ShippingRequest(BaseModel):
     divipola_destino: str
     shipping_method: str = "delivery"  # delivery, pickup
-    items: List[CartItem]
+    items: List[CartItem] = Field(..., min_items=1, max_items=100)
 
 class ShippingResponse(BaseModel):
     zona: str
@@ -29,7 +29,9 @@ class ShippingResponse(BaseModel):
 @router.post("/api/shipping/calculate", response_model=ShippingResponse)
 def calculate_shipping(req: ShippingRequest, db: Session = Depends(get_db)):
     """Calcula dinámicamente el costo del flete según el carrito del usuario."""
-    
+    if sum(item.quantity for item in req.items) > 1000:
+        raise HTTPException(status_code=400, detail="Cantidad máxima por cotización excedida (máximo 1000 unidades).")
+
     productos_en_carrito = []
     
     for item in req.items:
@@ -39,13 +41,11 @@ def calculate_shipping(req: ShippingRequest, db: Session = Depends(get_db)):
             
         precio = prod.price_local if prod.price_local else (prod.price_usd * 4000) # Fallback conversión
         
-        # Agregamos N veces según la cantidad para calcular el peso total exacto
-        for _ in range(item.quantity):
-            productos_en_carrito.append({
-                "peso_g": prod.weight_grams or 500,
-                "precio": precio,
-                "shipping_class": prod.shipping_class or "normal"
-            })
+        productos_en_carrito.append({
+            "peso_g": (prod.weight_grams or 500) * item.quantity,
+            "precio": precio * item.quantity,
+            "shipping_class": prod.shipping_class or "normal"
+        })
             
     if not productos_en_carrito:
         raise HTTPException(status_code=400, detail="No se encontraron productos válidos para cotizar.")

@@ -7,7 +7,7 @@ from ..database.connection import get_db
 from ..database.models.user import User
 from ..database.models.transport import Vehicle, Trip, VehicleStatus, TripStatus, DriverLegalAudit, DriverCredit, VehicleType
 from ..schemas.transport import VehicleCreate, VehicleResponse, TripCreate, TripResponse, TripAcceptRequest, DriverStatusUpdate, VehicleAuditUpdate, TripCounterOfferRequest, PassengerAcceptOfferRequest, PassengerRejectOfferRequest
-from ..utils.auth import get_current_user_object as get_current_user
+from ..utils.auth import get_current_user_object as get_current_user, require_admin
 import math
 
 import firebase_admin
@@ -33,18 +33,10 @@ def _get_commission_rate(trip: Trip) -> float:
     return 0.10
 
 import os
-# Initialize Firebase Admin if not already initialized
-if not firebase_admin._apps:
-    try:
-        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        cert_path = os.path.join(base_dir, 'database', 'firebase-key.json')
-        cred = credentials.Certificate(cert_path)
-        firebase_admin.initialize_app(cred, options={
-            'databaseURL': 'https://tei-transport-493e7-default-rtdb.firebaseio.com'
-        })
-        logger.info("Firebase Admin initialized successfully.")
-    except Exception as e:
-        logger.error(f"Error initializing Firebase Admin: {e}")
+from ..utils.firebase_init import init_firebase_app
+
+# Initialize Firebase Admin if not already initialized (Secret Manager JSON or local file)
+init_firebase_app()
 
 from sqlalchemy import text
 
@@ -288,9 +280,13 @@ def request_trip(payload: TripCreate, db: Session = Depends(get_db), current_use
     
     method = (payload.payment_method or "cash").lower()
     EXCHANGE_RATE = 4500.0
+
+    if payload.proposed_price <= 0:
+        raise HTTPException(status_code=400, detail="El precio propuesto debe ser mayor a cero.")
     
     # Si paga con Saldo Banco TEI, validar saldo y retener en garantía (Escrow) de verified_balance
     if method == "tei_bank":
+        current_user = db.query(User).filter(User.id == user_id).with_for_update().first()
         fare_usd = payload.proposed_price / EXCHANGE_RATE
         banco_usd = float(current_user.verified_balance or 0.0)
         
@@ -307,6 +303,7 @@ def request_trip(payload: TripCreate, db: Session = Depends(get_db), current_use
 
     # Si paga con Bolsa de Fidelización TEI, validar saldo y retener en garantía (Escrow) de purchase_balance
     elif method == "loyalty_bag":
+        current_user = db.query(User).filter(User.id == user_id).with_for_update().first()
         fare_usd = payload.proposed_price / EXCHANGE_RATE
         loyalty_usd = float(current_user.purchase_balance or 0.0)
         
@@ -460,13 +457,21 @@ def accept_trip(payload: TripAcceptRequest, db: Session = Depends(get_db), curre
         
     if trip.passenger_id == current_user.id:
         raise HTTPException(status_code=400, detail="Cannot accept your own trip.")
+
+    if payload.counter_offer is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="Usa /api/transport/trip/counter-offer para enviar una contraoferta al pasajero."
+        )
+
+    current_user = db.query(User).filter(User.id == user_id).with_for_update().first()
         
     # Comisión: 10% estándar, 9% para carga intermunicipal (> 35km).
     commission_rate = _get_commission_rate(trip)
 
     trip.driver_id = current_user.id
     trip.status = TripStatus.ASSIGNED
-    trip.final_price = payload.counter_offer if payload.counter_offer else trip.proposed_price
+    trip.final_price = trip.proposed_price
     trip.platform_fee = trip.final_price * commission_rate
     trip.driver_earnings = trip.final_price - trip.platform_fee
     
@@ -474,39 +479,7 @@ def accept_trip(payload: TripAcceptRequest, db: Session = Depends(get_db), curre
     is_digital = (trip.payment_method in ["tei_bank", "loyalty_bag"])
 
     if is_digital:
-        # En viaje digital con Saldo Banco TEI o Bolsa de Fidelización TEI:
-        # El pasajero depositó inicialmente la tarifa propuesta en custodia (Escrow).
-        # Si hubo una contraoferta aceptada con un valor diferente, ajustar la diferencia de custodia:
-        if payload.counter_offer and payload.counter_offer != trip.proposed_price:
-            passenger = db.query(User).filter(User.id == trip.passenger_id).first()
-            if passenger:
-                diff_cop = payload.counter_offer - trip.proposed_price
-                diff_usd = diff_cop / EXCHANGE_RATE
-                if trip.payment_method == "loyalty_bag":
-                    current_passenger_usd = float(passenger.purchase_balance or 0.0)
-                    if diff_cop > 0:
-                        if current_passenger_usd < diff_usd:
-                            raise HTTPException(
-                                status_code=400,
-                                detail="El pasajero no cuenta con saldo suficiente en su Bolsa de Fidelización TEI para cubrir esta contraoferta."
-                            )
-                        passenger.purchase_balance = round(current_passenger_usd - diff_usd, 4)
-                    else:
-                        passenger.purchase_balance = round(current_passenger_usd + abs(diff_usd), 4)
-                else:
-                    current_passenger_usd = float(passenger.verified_balance or 0.0)
-                    if diff_cop > 0:
-                        if current_passenger_usd < diff_usd:
-                            raise HTTPException(
-                                status_code=400,
-                                detail="El pasajero no cuenta con saldo suficiente en Banco TEI para cubrir esta contraoferta."
-                            )
-                        passenger.verified_balance = round(current_passenger_usd - diff_usd, 4)
-                    else:
-                        passenger.verified_balance = round(current_passenger_usd + abs(diff_usd), 4)
-        # El conductor NO paga comisión por adelantado de su saldo disponible.
-        # Al finalizar el viaje, el sistema liquidará la tarifa reteniendo la comisión y transfiriendo
-        # la ganancia neta directamente a la Billetera del Conductor.
+        pass
     else:
         # En viaje en EFECTIVO:
         # El conductor recibe el 100% en efectivo de mano del pasajero, por lo que cubre la comisión de plataforma.
@@ -517,7 +490,7 @@ def accept_trip(payload: TripAcceptRequest, db: Session = Depends(get_db), curre
         active_driver_credit = db.query(DriverCredit).filter(
             DriverCredit.driver_id == current_user.id,
             DriverCredit.status == "active"
-        ).first()
+        ).with_for_update().first()
 
         # Si el cupo está en mora (Normalización Operativa Día 4+), no puede tomar viajes
         if active_driver_credit and active_driver_credit.deadline_started_at:
@@ -678,6 +651,7 @@ def withdraw_offer(trip_id: int, db: Session = Depends(get_db), current_user: Us
 def passenger_accept_offer(payload: PassengerAcceptOfferRequest, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     """ Passenger accepts a driver's counter-offer from the auction """
     user_id = current_user.id if hasattr(current_user, 'id') else current_user.get('id')
+    current_user = db.query(User).filter(User.id == user_id).with_for_update().first()
     trip = db.query(Trip).filter(Trip.id == payload.trip_id).with_for_update().first()
     if not trip:
         raise HTTPException(status_code=404, detail="Viaje no encontrado.")
@@ -688,7 +662,7 @@ def passenger_accept_offer(payload: PassengerAcceptOfferRequest, db: Session = D
     if trip.status != TripStatus.SEARCHING:
         raise HTTPException(status_code=400, detail="El viaje ya no está disponible.")
 
-    driver = db.query(User).filter(User.id == payload.driver_id).first()
+    driver = db.query(User).filter(User.id == payload.driver_id).with_for_update().first()
     if not driver:
         raise HTTPException(status_code=404, detail="Conductor no encontrado.")
 
@@ -696,11 +670,29 @@ def passenger_accept_offer(payload: PassengerAcceptOfferRequest, db: Session = D
     if not vehicle or vehicle.status != VehicleStatus.APPROVED:
         raise HTTPException(status_code=400, detail="El vehículo del conductor no está aprobado.")
 
+    # Verificar que la oferta existe en Firebase, sigue pendiente y su precio coincide
+    offer_data = None
+    try:
+        offer_ref = firebase_db.reference(f'trips/active/{trip.id}/offers/{payload.driver_id}')
+        offer_data = offer_ref.get()
+    except Exception as fb_err:
+        logger.error(f"Error consultando oferta en Firebase: {fb_err}")
+        raise HTTPException(status_code=503, detail="No se pudo verificar la oferta en tiempo real.")
+
+    if not isinstance(offer_data, dict) or offer_data.get("status") != "pending":
+        raise HTTPException(status_code=400, detail="La oferta del conductor no existe o ya no está vigente.")
+    try:
+        offer_price = float(offer_data.get("price") or 0.0)
+    except (TypeError, ValueError):
+        offer_price = 0.0
+    if offer_price <= 0 or abs(offer_price - payload.price) > 1.0:
+        raise HTTPException(status_code=400, detail="El monto aceptado no coincide con la oferta real del conductor.")
+
     commission_rate = _get_commission_rate(trip)
 
     trip.driver_id = driver.id
     trip.status = TripStatus.ASSIGNED
-    trip.final_price = payload.price
+    trip.final_price = offer_price
     trip.platform_fee = trip.final_price * commission_rate
     trip.driver_earnings = trip.final_price - trip.platform_fee
 
@@ -708,7 +700,7 @@ def passenger_accept_offer(payload: PassengerAcceptOfferRequest, db: Session = D
     is_digital = (trip.payment_method in ["tei_bank", "loyalty_bag"])
 
     if is_digital:
-        price_diff = payload.price - trip.proposed_price
+        price_diff = offer_price - trip.proposed_price
         if trip.payment_method == "loyalty_bag":
             if price_diff > 0:
                 diff_usd = price_diff / EXCHANGE_RATE
@@ -743,7 +735,7 @@ def passenger_accept_offer(payload: PassengerAcceptOfferRequest, db: Session = D
         active_driver_credit = db.query(DriverCredit).filter(
             DriverCredit.driver_id == driver.id,
             DriverCredit.status == "active"
-        ).first()
+        ).with_for_update().first()
 
         # Si el cupo está en mora (Normalización Operativa Día 4+), no puede tomar viajes
         if active_driver_credit and active_driver_credit.deadline_started_at:
@@ -868,7 +860,7 @@ def start_trip(trip_id: int, db: Session = Depends(get_db), current_user: User =
 @router.post("/trip/{trip_id}/finish", status_code=status.HTTP_200_OK)
 def finish_trip(trip_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     """ Driver finishes the trip and triggers financial settlement + 91.5% MLM distribution (50% Caja Fuerte / 50% Bolsa Fidelizacion TEI) """
-    trip = db.query(Trip).filter(Trip.id == trip_id).first()
+    trip = db.query(Trip).filter(Trip.id == trip_id).with_for_update().first()
     if not trip:
         raise HTTPException(status_code=404, detail="Trip not found.")
         
@@ -890,7 +882,7 @@ def finish_trip(trip_id: int, db: Session = Depends(get_db), current_user: User 
     trip.status = TripStatus.COMPLETED
     trip.completed_at = datetime.utcnow()
     
-    driver = db.query(User).filter(User.id == trip.driver_id).first()
+    driver = db.query(User).filter(User.id == trip.driver_id).with_for_update().first()
     passenger = db.query(User).filter(User.id == trip.passenger_id).first()
     EXCHANGE_RATE = 4500.0
     
@@ -993,6 +985,9 @@ def cancel_trip(trip_id: int, db: Session = Depends(get_db), current_user: User 
         
     if trip.status in [TripStatus.COMPLETED, TripStatus.CANCELLED]:
         raise HTTPException(status_code=400, detail="Trip is already finished or cancelled.")
+
+    if trip.status == TripStatus.IN_PROGRESS and current_user.id == trip.passenger_id:
+        raise HTTPException(status_code=400, detail="No puedes cancelar un viaje que ya está en progreso.")
         
     was_assigned = (trip.status == TripStatus.ASSIGNED)
     driver_id = trip.driver_id
@@ -1003,23 +998,34 @@ def cancel_trip(trip_id: int, db: Session = Depends(get_db), current_user: User 
     
     # 1. Reembolso al Pasajero si pagó con Saldo Banco TEI o Bolsa de Fidelización TEI
     if trip.payment_method == "tei_bank":
-        passenger = db.query(User).filter(User.id == trip.passenger_id).first()
+        passenger = db.query(User).filter(User.id == trip.passenger_id).with_for_update().first()
         if passenger:
             fare_usd = (trip.final_price or trip.proposed_price or 0.0) / EXCHANGE_RATE
             passenger.verified_balance = round((passenger.verified_balance or 0.0) + fare_usd, 4)
     elif trip.payment_method == "loyalty_bag":
-        passenger = db.query(User).filter(User.id == trip.passenger_id).first()
+        passenger = db.query(User).filter(User.id == trip.passenger_id).with_for_update().first()
         if passenger:
             fare_usd = (trip.final_price or trip.proposed_price or 0.0) / EXCHANGE_RATE
             passenger.purchase_balance = round((passenger.purchase_balance or 0.0) + fare_usd, 4)
             
     # 2. Reembolso al Conductor si era viaje en efectivo y se le había debitado la comisión
     elif was_assigned and driver_id and platform_fee_cop:
-        driver = db.query(User).filter(User.id == driver_id).first()
+        driver = db.query(User).filter(User.id == driver_id).with_for_update().first()
         if driver:
-            fee_usd = platform_fee_cop / EXCHANGE_RATE
-            driver.available_balance += fee_usd
-            driver_earnings_cop = trip.final_price - trip.platform_fee
+            active_driver_credit = db.query(DriverCredit).filter(
+                DriverCredit.driver_id == driver_id,
+                DriverCredit.status == "active"
+            ).with_for_update().first()
+            if active_driver_credit and (active_driver_credit.used_commission_cop or 0.0) > 0:
+                reverted_from_credit = min(float(active_driver_credit.used_commission_cop), float(platform_fee_cop))
+                active_driver_credit.used_commission_cop = max(0.0, float(active_driver_credit.used_commission_cop) - reverted_from_credit)
+                remaining_wallet_cop = max(0.0, float(platform_fee_cop) - reverted_from_credit)
+                if remaining_wallet_cop > 0:
+                    driver.available_balance = (driver.available_balance or 0.0) + (remaining_wallet_cop / EXCHANGE_RATE)
+            else:
+                fee_usd = platform_fee_cop / EXCHANGE_RATE
+                driver.available_balance = (driver.available_balance or 0.0) + fee_usd
+            driver_earnings_cop = (trip.final_price or 0.0) - platform_fee_cop
             driver_earnings_usd = driver_earnings_cop / EXCHANGE_RATE
             driver.total_earnings = max(0, (driver.total_earnings or 0) - driver_earnings_usd)
             driver.monthly_earnings = max(0, (driver.monthly_earnings or 0) - driver_earnings_usd)
@@ -1052,12 +1058,15 @@ def rate_trip(trip_id: int, payload: RateRequest, db: Session = Depends(get_db),
     if payload.stars < 1 or payload.stars > 7:
         raise HTTPException(status_code=400, detail="Rating must be between 1 and 7")
         
-    trip = db.query(Trip).filter(Trip.id == trip_id).first()
+    trip = db.query(Trip).filter(Trip.id == trip_id).with_for_update().first()
     if not trip or trip.passenger_id != current_user.id:
         raise HTTPException(status_code=404, detail="Trip not found.")
         
     if trip.status != TripStatus.COMPLETED:
         raise HTTPException(status_code=400, detail="Only completed trips can be rated.")
+
+    if trip.driver_rating is not None:
+        raise HTTPException(status_code=400, detail="Este viaje ya fue calificado.")
         
     trip.driver_rating = payload.stars
     trip.driver_rating_comment = payload.comment
@@ -1091,7 +1100,7 @@ def rate_passenger(trip_id: int, payload: PassengerRateRequest, db: Session = De
     if payload.stars < 1 or payload.stars > 5:
         raise HTTPException(status_code=400, detail="Rating must be between 1 and 5")
         
-    trip = db.query(Trip).filter(Trip.id == trip_id).first()
+    trip = db.query(Trip).filter(Trip.id == trip_id).with_for_update().first()
     if not trip:
         raise HTTPException(status_code=404, detail="Viaje no encontrado.")
     if trip.driver_id != current_user.id:
@@ -1099,6 +1108,9 @@ def rate_passenger(trip_id: int, payload: PassengerRateRequest, db: Session = De
         
     if trip.status != TripStatus.COMPLETED:
         raise HTTPException(status_code=400, detail="Solo se pueden calificar viajes completados.")
+
+    if trip.passenger_rating is not None:
+        raise HTTPException(status_code=400, detail="Este pasajero ya fue calificado en este viaje.")
         
     trip.passenger_rating = payload.stars
     trip.passenger_rating_comment = payload.comment
@@ -1528,12 +1540,13 @@ def request_driver_credit(
     Tasa: 0.09% diario (mínimo 1 día). ¡Los primeros 3 días Gratis!
     """
     EXCHANGE_RATE = 4500.0
+    current_user = db.query(User).filter(User.id == current_user.id).with_for_update().first()
 
     # Verificar si ya tiene crédito activo pendiente
     existing_active = db.query(DriverCredit).filter(
         DriverCredit.driver_id == current_user.id,
         DriverCredit.status == "active"
-    ).first()
+    ).with_for_update().first()
     if existing_active:
         raise HTTPException(
             status_code=400,
@@ -1665,10 +1678,11 @@ def pay_driver_credit(
     2. 'tei_bank': Saldo disponible en Banco TEI.
     """
     EXCHANGE_RATE = 4500.0
+    current_user = db.query(User).filter(User.id == current_user.id).with_for_update().first()
     active_credit = db.query(DriverCredit).filter(
         DriverCredit.driver_id == current_user.id,
         DriverCredit.status == "active"
-    ).first()
+    ).with_for_update().first()
     if not active_credit:
         raise HTTPException(status_code=400, detail="No tienes ningún cupo activo pendiente de pago.")
 
@@ -1747,6 +1761,7 @@ def recharge_wallet_internal(
     (Caja Fuerte solo opera como Línea de Crédito / Respaldo para preservar la retención tributaria).
     """
     EXCHANGE_RATE = 4500.0
+    current_user = db.query(User).filter(User.id == current_user.id).with_for_update().first()
     user_id = current_user.id
 
     if payload.source == "caja_fuerte":
@@ -1759,7 +1774,7 @@ def recharge_wallet_internal(
     active_credit = db.query(DriverCredit).filter(
         DriverCredit.driver_id == user_id,
         DriverCredit.status == "active"
-    ).first()
+    ).with_for_update().first()
 
     now = datetime.utcnow()
     total_due_cop = 0.0
@@ -2018,9 +2033,11 @@ def recharge_wallet(payload: RechargeRequest, db: Session = Depends(get_db), cur
     db.add(tx)
     db.commit()
     
-    # Generate Wompi Signature
-    public_key = os.getenv("WOMPI_PUBLIC_KEY", "pub_prod_7RZSGU1HYfnPDH2Lt9g1pxHDnbp7NFg1")
-    integrity_secret = os.getenv("WOMPI_INTEGRITY_SECRET", "prod_integrity_4RNpPb0yVueGb91inYpwxhbwVDOxdmq7")
+    # Generate Wompi Signature (no hardcoded production secrets)
+    public_key = os.getenv("WOMPI_PUBLIC_KEY", "").strip()
+    integrity_secret = os.getenv("WOMPI_INTEGRITY_SECRET", "").strip()
+    if not public_key or not integrity_secret:
+        raise HTTPException(status_code=503, detail="Wompi no está configurado en este entorno.")
     
     signature_string = f"{reference}{amount_in_cents}COP{integrity_secret}"
     signature = hashlib.sha256(signature_string.encode('utf-8')).hexdigest()
@@ -2071,6 +2088,7 @@ def withdraw_driver_wallet(
     """
     EXCHANGE_RATE = 4500.0
     MIN_WITHDRAW_COP = 49500.0  # $11.00 USD ($49.500 COP)
+    current_user = db.query(User).filter(User.id == current_user.id).with_for_update().first()
 
     # 1. Validación Obligatoria de KYC
     from ..database.models.compliance_record import ComplianceRecord
@@ -2262,10 +2280,11 @@ def cancel_driver_withdrawal(
     y reintegrar inmediatamente el saldo a su billetera.
     """
     from ..database.models.withdrawal import WithdrawalRequest
+    current_user = db.query(User).filter(User.id == current_user.id).with_for_update().first()
     req = db.query(WithdrawalRequest).filter(
         WithdrawalRequest.id == withdrawal_id,
         WithdrawalRequest.user_id == current_user.id
-    ).first()
+    ).with_for_update().first()
     if not req:
         raise HTTPException(status_code=404, detail="Solicitud de retiro no encontrada.")
     if req.status != "pending":
@@ -2295,11 +2314,12 @@ def revert_unverified_withdrawal(
     """
     from ..database.models.withdrawal import WithdrawalRequest
     EXCHANGE_RATE = 4500.0
+    current_user = db.query(User).filter(User.id == current_user.id).with_for_update().first()
     pending_w = db.query(WithdrawalRequest).filter(
         WithdrawalRequest.user_id == current_user.id,
         WithdrawalRequest.source_type == "driver_wallet",
         WithdrawalRequest.status == "pending"
-    ).order_by(WithdrawalRequest.id.desc()).first()
+    ).order_by(WithdrawalRequest.id.desc()).with_for_update().first()
 
     if not pending_w:
         return {"message": "No tienes retiros pendientes por reintegrar.", "reverted": False}
@@ -2325,6 +2345,7 @@ def get_pending_vehicles(
     current_user: User = Depends(get_current_user)
 ):
     """ Get vehicles for admin KYC approval with complete driver and vehicle data """
+    require_admin(current_user)
     query = db.query(Vehicle)
     if status_filter != "all":
         query = query.filter(Vehicle.status == status_filter)
@@ -2382,6 +2403,7 @@ def get_pending_vehicles(
 @router.get("/admin/drivers", status_code=status.HTTP_200_OK)
 def get_approved_drivers(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     """ Get all approved drivers with full profile and verification audit documents """
+    require_admin(current_user)
     vehicles = db.query(Vehicle).filter(Vehicle.status == VehicleStatus.APPROVED).order_by(Vehicle.created_at.desc()).all()
     
     results = []
@@ -2428,6 +2450,7 @@ def get_approved_drivers(db: Session = Depends(get_db), current_user: User = Dep
 @router.post("/admin/vehicle/{vehicle_id}/approve", status_code=status.HTTP_200_OK)
 def approve_vehicle(vehicle_id: int, action: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     """ Approve or reject a vehicle """
+    require_admin(current_user)
     vehicle = db.query(Vehicle).filter(Vehicle.id == vehicle_id).first()
     if not vehicle:
         raise HTTPException(status_code=404, detail="Vehicle not found")
@@ -2452,6 +2475,7 @@ def save_vehicle_audit(
     current_user: User = Depends(get_current_user)
 ):
     """ Guarda las capturas oficiales de validación (Policía, Procuraduría, RUNT) y notas de auditoría """
+    require_admin(current_user)
     vehicle = db.query(Vehicle).filter(Vehicle.id == vehicle_id).first()
     if not vehicle:
         raise HTTPException(status_code=404, detail="Vehículo no encontrado")

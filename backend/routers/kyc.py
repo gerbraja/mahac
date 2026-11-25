@@ -7,11 +7,14 @@ from pydantic import BaseModel
 from ..database.connection import get_db
 from ..database.models.user import User
 from ..database.models.compliance_record import ComplianceRecord
-from ..utils.auth import get_current_user
+from ..utils.auth import get_current_user, verify_country_admin_scope
 from ..services.kyc_ai_service import validate_documents_with_gemini
+import hmac
+import hashlib
 import logging
 import json
 import os
+import time
 
 router = APIRouter(
     prefix="/api/kyc",
@@ -24,6 +27,44 @@ logger = logging.getLogger(__name__)
 # Directory to save uploaded files (ephemeral inside the Cloud Run instance)
 UPLOAD_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "uploads"))
 os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+MAX_KYC_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
+
+
+def _detect_safe_kyc_mime(content: bytes) -> Optional[str]:
+    """Validate real magic bytes of KYC uploads to prevent XSS/HTML/executable smuggling."""
+    if not content or len(content) < 4:
+        return None
+    if content[:4] == b"%PDF":
+        return "application/pdf"
+    if content[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if content[:4] == b"\x89PNG":
+        return "image/png"
+    if len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+async def _read_and_validate_kyc_upload(upload: UploadFile, label: str) -> tuple[bytes, str]:
+    content = await upload.read(MAX_KYC_FILE_SIZE + 1)
+    if len(content) == 0:
+        raise HTTPException(status_code=400, detail=f"El archivo '{label}' está vacío.")
+    if len(content) > MAX_KYC_FILE_SIZE:
+        raise HTTPException(status_code=400, detail=f"El archivo '{label}' supera el límite máximo permitido de 10 MB.")
+    safe_mime = _detect_safe_kyc_mime(content)
+    if not safe_mime:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Formato no permitido para '{label}'. Solo se aceptan archivos PDF, JPG, PNG o WEBP válidos."
+        )
+    return content, safe_mime
+
+
+def _build_signed_kyc_url(base_url: str, record_id: int, doc_type: str, ttl_seconds: int = 3600) -> str:
+    exp = int(time.time()) + ttl_seconds
+    sig = _sign_kyc_doc(record_id, doc_type, exp)
+    return f"{base_url}/api/kyc/document/{record_id}/{doc_type}?exp={exp}&sig={sig}"
 
 def try_decrypt_pdf(content: bytes, password: str) -> bytes:
     """
@@ -84,14 +125,15 @@ async def validate_kyc_documents(
     except json.JSONDecodeError:
         raise HTTPException(status_code=400, detail="Invalid compliance_data JSON format")
 
-    rut_content = await rut.read()
-    cedula_content = await cedula.read()
-    bank_content = await bank_certificate.read()
+    rut_content, rut_safe_mime = await _read_and_validate_kyc_upload(rut, "RUT")
+    cedula_content, cedula_safe_mime = await _read_and_validate_kyc_upload(cedula, "Cédula")
+    bank_content, bank_safe_mime = await _read_and_validate_kyc_upload(bank_certificate, "Certificado Bancario")
+    profile_photo_content, photo_safe_mime = await _read_and_validate_kyc_upload(profile_photo, "Foto de Perfil")
     
     logger.info(f"KYC Uploads for {current_user.email}:")
-    logger.info(f"  RUT: filename={rut.filename}, content_type={rut.content_type}, size={len(rut_content)} bytes")
-    logger.info(f"  Cedula: filename={cedula.filename}, content_type={cedula.content_type}, size={len(cedula_content)} bytes")
-    logger.info(f"  Bank: filename={bank_certificate.filename}, content_type={bank_certificate.content_type}, size={len(bank_content)} bytes")
+    logger.info(f"  RUT: filename={rut.filename}, mime={rut_safe_mime}, size={len(rut_content)} bytes")
+    logger.info(f"  Cedula: filename={cedula.filename}, mime={cedula_safe_mime}, size={len(cedula_content)} bytes")
+    logger.info(f"  Bank: filename={bank_certificate.filename}, mime={bank_safe_mime}, size={len(bank_content)} bytes")
     
     input_document_id_rut = data.get("input_document_id_rut")
     if not input_document_id_rut:
@@ -140,9 +182,9 @@ async def validate_kyc_documents(
 
     # 1. AI Validation
     validation_result = validate_documents_with_gemini(
-        (rut_content, rut.content_type or "image/jpeg"), 
-        (cedula_content, cedula.content_type or "image/jpeg"), 
-        (bank_content, bank_certificate.content_type or "image/jpeg"), 
+        (rut_content, rut_safe_mime), 
+        (cedula_content, cedula_safe_mime), 
+        (bank_content, bank_safe_mime), 
         user_data
     )
     
@@ -235,8 +277,6 @@ async def validate_kyc_documents(
     record.rut_file_bytes = rut_content
     record.cedula_file_bytes = cedula_content
     record.bank_file_bytes = bank_content
-    
-    profile_photo_content = await profile_photo.read()
     record.profile_photo_file_bytes = profile_photo_content
     
     record.rut_filename = rut.filename
@@ -244,20 +284,20 @@ async def validate_kyc_documents(
     record.bank_filename = bank_certificate.filename
     record.profile_photo_filename = profile_photo.filename
     
-    record.rut_mime_type = rut.content_type or "application/pdf"
-    record.cedula_mime_type = cedula.content_type or "image/jpeg"
-    record.bank_mime_type = bank_certificate.content_type or "application/pdf"
-    record.profile_photo_mime_type = profile_photo.content_type or "image/jpeg"
+    record.rut_mime_type = rut_safe_mime
+    record.cedula_mime_type = cedula_safe_mime
+    record.bank_mime_type = bank_safe_mime
+    record.profile_photo_mime_type = photo_safe_mime
         
     # Generate URLs pointing to our new FastAPI serving endpoint (forced to HTTPS since SSL terminates at the Cloud Run load balancer)
     base_url = str(request.base_url).rstrip("/")
     if base_url.startswith("http://") and "localhost" not in base_url and "127.0.0.1" not in base_url:
         base_url = "https://" + base_url[7:]
         
-    record.rut_url = f"{base_url}/api/kyc/document/{record.id}/rut?sig={_sign_kyc_doc(record.id, 'rut')}"
-    record.cedula_url = f"{base_url}/api/kyc/document/{record.id}/cedula?sig={_sign_kyc_doc(record.id, 'cedula')}"
-    record.bank_certificate_url = f"{base_url}/api/kyc/document/{record.id}/bank?sig={_sign_kyc_doc(record.id, 'bank')}"
-    record.profile_photo_url = f"{base_url}/api/kyc/document/{record.id}/photo?sig={_sign_kyc_doc(record.id, 'photo')}"
+    record.rut_url = _build_signed_kyc_url(base_url, record.id, 'rut')
+    record.cedula_url = _build_signed_kyc_url(base_url, record.id, 'cedula')
+    record.bank_certificate_url = _build_signed_kyc_url(base_url, record.id, 'bank')
+    record.profile_photo_url = _build_signed_kyc_url(base_url, record.id, 'photo')
     
     # Save AI Extracted & Verified Details
     record.bank_name = details.get("bank_name")
@@ -288,11 +328,9 @@ async def validate_kyc_documents(
     }
 
 
-def _sign_kyc_doc(record_id: int, doc_type: str) -> str:
-    import hmac
-    import hashlib
+def _sign_kyc_doc(record_id: int, doc_type: str, exp: int) -> str:
     from ..utils.auth import SECRET_KEY
-    msg = f"kyc_doc:{record_id}:{doc_type}".encode("utf-8")
+    msg = f"kyc_doc:{record_id}:{doc_type}:{exp}".encode("utf-8")
     return hmac.new(SECRET_KEY.encode("utf-8"), msg, hashlib.sha256).hexdigest()
 
 
@@ -301,18 +339,20 @@ def get_kyc_document(
     record_id: int,
     doc_type: str,
     sig: Optional[str] = None,
+    exp: Optional[int] = None,
     current_user: Optional[User] = Depends(
         __import__("backend.utils.auth", fromlist=["get_current_user_optional"]).get_current_user_optional
     ),
     db: Session = Depends(get_db)
 ):
-    import hmac
     record = db.query(ComplianceRecord).filter(ComplianceRecord.id == record_id).first()
     if not record:
         raise HTTPException(status_code=404, detail="Record not found")
 
-    expected_sig = _sign_kyc_doc(record_id, doc_type)
-    has_valid_sig = bool(sig and hmac.compare_digest(sig, expected_sig))
+    has_valid_sig = False
+    if sig and exp and exp >= int(time.time()):
+        expected_sig = _sign_kyc_doc(record_id, doc_type, exp)
+        has_valid_sig = hmac.compare_digest(sig, expected_sig)
     has_valid_user = bool(current_user and (getattr(current_user, "is_admin", False) or current_user.id == record.user_id))
 
     if not has_valid_sig and not has_valid_user:
@@ -322,30 +362,30 @@ def get_kyc_document(
     if doc_type == "rut":
         file_bytes = record.rut_file_bytes
         filename = record.rut_filename or "rut.pdf"
-        media_type = record.rut_mime_type or "application/pdf"
     elif doc_type == "cedula":
         file_bytes = record.cedula_file_bytes
         filename = record.cedula_filename or "cedula.jpg"
-        media_type = record.cedula_mime_type or "image/jpeg"
     elif doc_type == "bank":
         file_bytes = record.bank_file_bytes
         filename = record.bank_filename or "bank_certificate.pdf"
-        media_type = record.bank_mime_type or "application/pdf"
     elif doc_type == "photo":
         file_bytes = record.profile_photo_file_bytes
         filename = record.profile_photo_filename or "profile_photo.jpg"
-        media_type = record.profile_photo_mime_type or "image/jpeg"
     else:
         raise HTTPException(status_code=400, detail="Invalid document type")
         
     if not file_bytes:
         raise HTTPException(status_code=404, detail=f"Document of type '{doc_type}' is empty or not found in database")
+
+    safe_mime = _detect_safe_kyc_mime(bytes(file_bytes)) or "application/octet-stream"
+    safe_name = os.path.basename(filename).replace('"', "").replace("\r", "").replace("\n", "") or "document"
         
-    # Return file directly from database memory with correct inline headers to open in tab
     headers = {
-        "Content-Disposition": f"inline; filename=\"{filename}\""
+        "Content-Disposition": f'inline; filename="{safe_name}"',
+        "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; sandbox",
+        "X-Content-Type-Options": "nosniff",
     }
-    return Response(content=file_bytes, media_type=media_type, headers=headers)
+    return Response(content=file_bytes, media_type=safe_mime, headers=headers)
 
 
 @router.get("/status")
@@ -380,6 +420,13 @@ def get_all_compliance_records(
         raise HTTPException(status_code=403, detail="Not authorized")
         
     query = db.query(ComplianceRecord).join(User)
+
+    if getattr(current_user, "admin_role", "") == "country_admin":
+        admin_countries = [c.strip() for c in (current_user.admin_country or "").split(",") if c.strip()]
+        if not admin_countries:
+            return []
+        if not country or country not in admin_countries:
+            country = admin_countries[0]
     
     if country and country != "Todos":
         query = query.filter(User.country == country)
@@ -407,11 +454,11 @@ def get_all_compliance_records(
             "ai_validation_status": r.ai_validation_status or "passed",
             "rejection_reason": r.rejection_reason,
             
-            # Document URLs (HMAC-signed)
-            "rut_url": f"{base_url}/api/kyc/document/{r.id}/rut?sig={_sign_kyc_doc(r.id, 'rut')}",
-            "cedula_url": f"{base_url}/api/kyc/document/{r.id}/cedula?sig={_sign_kyc_doc(r.id, 'cedula')}",
-            "bank_certificate_url": f"{base_url}/api/kyc/document/{r.id}/bank?sig={_sign_kyc_doc(r.id, 'bank')}",
-            "profile_photo_url": f"{base_url}/api/kyc/document/{r.id}/photo?sig={_sign_kyc_doc(r.id, 'photo')}", 
+            # Document URLs (HMAC-signed with expiration)
+            "rut_url": _build_signed_kyc_url(base_url, r.id, 'rut'),
+            "cedula_url": _build_signed_kyc_url(base_url, r.id, 'cedula'),
+            "bank_certificate_url": _build_signed_kyc_url(base_url, r.id, 'bank'),
+            "profile_photo_url": _build_signed_kyc_url(base_url, r.id, 'photo'), 
             
             # User Inputted Details (for verification cross-check)
             "input_full_name_cedula": r.input_full_name_cedula,
@@ -487,6 +534,10 @@ def approve_kyc(
     user = record.user
     if not user:
         raise HTTPException(status_code=404, detail="Associated user not found")
+
+    if record.user_id == current_user.id and getattr(current_user, "admin_role", "") != "superadmin":
+        raise HTTPException(status_code=403, detail="No puedes aprobar o rechazar tu propio KYC.")
+    verify_country_admin_scope(current_user, user.country)
         
     # 1. Update the record with the final approved values (which may have been corrected by admin)
     record.input_full_name_cedula = payload.full_name_cedula
@@ -547,6 +598,10 @@ def reject_kyc(
     user = record.user
     if not user:
         raise HTTPException(status_code=404, detail="Associated user not found")
+
+    if record.user_id == current_user.id and getattr(current_user, "admin_role", "") != "superadmin":
+        raise HTTPException(status_code=403, detail="No puedes aprobar o rechazar tu propio KYC.")
+    verify_country_admin_scope(current_user, user.country)
         
     record.status = "rejected"
     record.rejection_reason = payload.reason

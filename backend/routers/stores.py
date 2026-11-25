@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional, List
 import logging
 
@@ -8,6 +8,7 @@ from backend.database.connection import get_db
 from backend.database.models.merchant import Merchant, MerchantStatus
 from backend.database.models.merchant_product import MerchantProduct
 from backend.database.models.merchant_order import MerchantOrder, MerchantOrderItem, MerchantOrderStatus
+from backend.database.models.user import User
 from backend.utils.auth import get_current_user
 
 logger = logging.getLogger(__name__)
@@ -77,15 +78,18 @@ def get_store_products(store_slug: str, db: Session = Depends(get_db)):
 
 class CheckoutItem(BaseModel):
     product_id: int
-    quantity: int
+    quantity: int = Field(..., gt=0, le=500)
     options: Optional[str] = None
 
 class StoreCheckoutRequest(BaseModel):
-    items: List[CheckoutItem]
-    payment_mode: str = "direct_cod" # "escrow" (Mode B) or "direct_cod" (Mode A)
+    items: List[CheckoutItem] = Field(..., min_items=1, max_items=100)
+    payment_mode: str = "direct_cod" # "escrow", "loyalty_bag", or "direct_cod"
 
 @router.post("/{store_slug}/checkout")
 def store_checkout(store_slug: str, data: StoreCheckoutRequest, db: Session = Depends(get_db), current_user = Depends(get_current_user)):
+    if data.payment_mode not in ("escrow", "loyalty_bag", "direct_cod"):
+        raise HTTPException(status_code=400, detail="Modo de pago inválido.")
+
     store = db.query(Merchant).filter(
         Merchant.store_slug == store_slug,
         Merchant.is_virtual_store == True,
@@ -98,6 +102,10 @@ def store_checkout(store_slug: str, data: StoreCheckoutRequest, db: Session = De
         
     if not data.items:
         raise HTTPException(status_code=400, detail="El carrito está vacío.")
+
+    current_user = db.query(User).filter(User.id == current_user.id).with_for_update().first()
+    if not current_user:
+        raise HTTPException(status_code=401, detail="Usuario no encontrado.")
         
     total_amount_cop = 0.0
     order_items = []
@@ -107,7 +115,7 @@ def store_checkout(store_slug: str, data: StoreCheckoutRequest, db: Session = De
             MerchantProduct.id == item.product_id,
             MerchantProduct.merchant_id == store.id,
             MerchantProduct.active == True
-        ).first()
+        ).with_for_update().first()
         
         if not product:
             raise HTTPException(status_code=404, detail=f"Producto con ID {item.product_id} no encontrado.")
@@ -134,6 +142,9 @@ def store_checkout(store_slug: str, data: StoreCheckoutRequest, db: Session = De
     EXCHANGE_RATE = 4500.0
     total_usd = total_cop / EXCHANGE_RATE
     commission_usd = commission_amount / EXCHANGE_RATE
+
+    if total_amount_cop <= 0 or total_usd <= 0:
+        raise HTTPException(status_code=400, detail="El monto total de la orden es inválido.")
     
     order = MerchantOrder(
         user_id=current_user.id,
@@ -194,7 +205,7 @@ def store_checkout(store_slug: str, data: StoreCheckoutRequest, db: Session = De
         
     else:
         # MODO A: Contra Entrega (Acuerdo Directo). TEI descuenta comisión al vendedor.
-        store_user = store.user
+        store_user = db.query(User).filter(User.id == store.user_id).with_for_update().first() if store.user_id else None
         if not store_user or store_user.available_balance < commission_usd:
             # Suspend the store because they can't pay the commission
             store.status = MerchantStatus.inactive

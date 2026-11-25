@@ -2,9 +2,11 @@ from datetime import datetime, timedelta
 import json
 from sqlalchemy.orm import Session
 from backend.database.models.product import Product
+from backend.database.models.pickup_point import PickupPoint
 from backend.database.models.order import Order
 from backend.database.models.order_item import OrderItem
 from backend.schemas.order import OrderCreate
+from backend.services.shipping_service import calcular_flete_interrapidisimo
 
 MINIMUM_PURCHASE_COP = 37700.0
 
@@ -51,9 +53,21 @@ def create_order(db: Session, payload: OrderCreate, current_user):
     total_cop = 0.0
     total_pv = 0.0
     order_items = []
+    productos_flete = []
+
+    if not payload.items:
+        raise ValueError("La orden debe contener al menos un producto.")
 
     for item in payload.items:
-        product = db.query(Product).filter(Product.id == item.product_id, Product.active == True).first()
+        if item.quantity <= 0:
+            raise ValueError("La cantidad debe ser mayor a cero.")
+
+        product = (
+            db.query(Product)
+            .filter(Product.id == item.product_id, Product.active == True)
+            .with_for_update()
+            .first()
+        )
         if not product:
             raise ValueError(f"Product {item.product_id} not found")
             
@@ -120,6 +134,12 @@ def create_order(db: Session, payload: OrderCreate, current_user):
             "subtotal_pv": subtotal_pv,
             "selected_options": getattr(item, 'selected_options', None)
         })
+        base_flete_precio = (product.price_local if product.price_local else (product.price_usd * 4000.0)) * item.quantity
+        productos_flete.append({
+            "peso_g": (product.weight_grams or 500) * item.quantity,
+            "precio": base_flete_precio,
+            "shipping_class": product.shipping_class or "normal"
+        })
 
     # Validate minimum purchase ($37,700 COP)
     is_activation_order = any(it["product"].is_activation for it in order_items)
@@ -133,35 +153,57 @@ def create_order(db: Session, payload: OrderCreate, current_user):
     guest_info_json = None
     if payload.guest_info:
         guest_info_json = json.dumps(payload.guest_info.dict())
-        
-        # Fallback: If no current_user (e.g. invalid token), try to match by email
-        if not user_id and payload.guest_info.email:
-             from backend.database.models.user import User
-             existing_user = db.query(User).filter(User.email == payload.guest_info.email).first()
-             if existing_user:
-                 user_id = existing_user.id
 
     # Determine Shipping Address
     shipping_addr = getattr(payload, "shipping_address", None)
     if not shipping_addr and current_user:
-         shipping_addr = f"{current_user.address}, {current_user.city}, {current_user.province}"
+        addr_parts = [
+            getattr(current_user, "address", None),
+            getattr(current_user, "city", None),
+            getattr(current_user, "province", None),
+        ]
+        shipping_addr = ", ".join(p for p in addr_parts if p) or None
     
     # Auto-detect shipping_type if not provided
     s_type = getattr(payload, "shipping_type", "delivery")
     if any(it["product"].is_activation for it in order_items):
         s_type = "activation"
 
+    # Recalculate shipping server-side (never trust client shipping_cost_base / shipping_tax_amount)
+    is_office_pickup = False
+    if s_type == "pickup" and payload.pickup_point_id:
+        point = db.query(PickupPoint).filter(PickupPoint.id == payload.pickup_point_id).first()
+        if point and "oficina" in (point.name or "").lower():
+            is_office_pickup = True
+
+    if is_office_pickup:
+        server_shipping_base = 0.0
+        server_shipping_tax = 0.0
+    else:
+        divipola = (
+            getattr(payload, "divipola_destino", None)
+            or (getattr(current_user, "municipio_id", None) if current_user else None)
+            or ""
+        )
+        ship_res = calcular_flete_interrapidisimo(
+            divipola_destino=divipola,
+            productos=productos_flete,
+            metodo_entrega="pickup" if s_type == "pickup" else "delivery",
+        )
+        server_shipping_base = float(ship_res.get("base_iva") or 0.0)
+        server_shipping_tax = float(ship_res.get("iva_flete") or 0.0)
+
     order = Order(
         user_id=user_id,
         guest_info=guest_info_json,
         total_usd=round(total_usd,2),
-        total_cop=round(total_cop + (payload.shipping_cost_base or 0.0) + (payload.shipping_tax_amount or 0.0), 2),
+        total_cop=round(total_cop + server_shipping_base + server_shipping_tax, 2),
         total_pv=round(total_pv,2),
         shipping_address=shipping_addr,
         shipping_type=s_type,
         payment_method=payload.payment_method,
-        shipping_cost_base=payload.shipping_cost_base or 0.0,
-        shipping_tax_amount=payload.shipping_tax_amount or 0.0,
+        shipping_cost_base=server_shipping_base,
+        shipping_tax_amount=server_shipping_tax,
         pickup_point_id=payload.pickup_point_id,
         status="reservado"
     )

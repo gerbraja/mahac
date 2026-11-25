@@ -1,11 +1,11 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import List, Optional, Any
 from datetime import datetime
 
 
 class OrderItemCreate(BaseModel):
     product_id: int
-    quantity: int
+    quantity: int = Field(..., gt=0, le=1000)
     selected_options: Optional[str] = None
 
 
@@ -31,15 +31,16 @@ class UserSummary(BaseModel):
 
 
 class OrderCreate(BaseModel):
-    items: List[OrderItemCreate]
+    items: List[OrderItemCreate] = Field(..., min_items=1, max_items=100)
     shipping_address: Optional[str] = None
     guest_info: Optional[GuestInfo] = None
     shipping_type: Optional[str] = "delivery" # delivery, pickup, activation
     payment_method: Optional[str] = None
     # New fields for detailed shipping
-    shipping_cost_base: Optional[float] = 0.0
-    shipping_tax_amount: Optional[float] = 0.0
+    shipping_cost_base: Optional[float] = Field(0.0, ge=0.0)
+    shipping_tax_amount: Optional[float] = Field(0.0, ge=0.0)
     pickup_point_id: Optional[int] = None
+    divipola_destino: Optional[str] = None
 
 
 class OrderItemOut(BaseModel):

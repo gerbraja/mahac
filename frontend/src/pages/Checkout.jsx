@@ -209,7 +209,8 @@ export default function Checkout() {
                 // Add detailed shipping fields for backend
                 shipping_cost_base: shippingDetails.base_iva || 0,
                 shipping_tax_amount: shippingDetails.iva_flete || 0,
-                pickup_point_id: shippingMethod === "pickup" ? parseInt(selectedPointId) : null
+                pickup_point_id: shippingMethod === "pickup" ? parseInt(selectedPointId) : null,
+                divipola_destino: shippingDivipola || ""
             };
 
             const res = await api.post("/api/orders/", payload);

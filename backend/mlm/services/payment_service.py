@@ -138,6 +138,12 @@ def process_successful_payment(db: Session, order_id: int, transaction_id: int =
     if not order:
         raise ValueError("Order not found")
 
+    if order.payment_confirmed_at is not None or (order.status or "").lower() in (
+        "paid", "pagado", "en_preparacion", "pendiente_envio", "enviado", "completado"
+    ):
+        print(f"ℹ️ Order #{order_id} already processed (status={order.status}). Skipping duplicate execution.")
+        return False
+
     # 0. Identify Order Characteristics
     is_activation = False
     is_pickup = (getattr(order, 'shipping_type', 'delivery') == "pickup")
@@ -179,7 +185,6 @@ def process_successful_payment(db: Session, order_id: int, transaction_id: int =
                         
                         # Asignación automática al Club de Fundadores (Límite 770)
                         if user.package_level >= 2 and not user.is_founder:
-                            from sqlalchemy import func
                             founders_count = db.query(func.count(User.id)).filter(User.is_founder == True).scalar() or 0
                             if founders_count < 770:
                                 user.is_founder = True

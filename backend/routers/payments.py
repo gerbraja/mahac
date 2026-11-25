@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 import os
 import logging
@@ -85,7 +85,7 @@ def verify_wompi_signature(payload: dict, secret: str | None) -> bool:
 
 class CreatePaymentRequest(BaseModel):
     order_id: Optional[int] = None
-    amount: float
+    amount: Optional[float] = Field(None, gt=0)
     currency: str = "COP"
     provider: str = "wompi"
     idempotency_key: Optional[str] = None
@@ -100,17 +100,30 @@ class CreatePaymentResponse(BaseModel):
 
 @router.post("/api/payments/create", response_model=CreatePaymentResponse)
 def create_payment(payload: CreatePaymentRequest, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    """Create a PaymentTransaction record and return provider session info (sandbox/demo).
+    """Create a PaymentTransaction record using authoritative server-side order amount."""
+    if not payload.order_id:
+        raise HTTPException(status_code=400, detail="order_id is required")
 
-    This endpoint is intentionally provider-agnostic and returns a simple
-    `provider_session` structure that the frontend can use to redirect to the
-    payment page or to open a widget. Replace the provider integration
-    section with a real SDK call for production.
-    """
+    order = db.query(Order).filter(Order.id == payload.order_id).first()
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+
+    if not getattr(user, "is_admin", False) and order.user_id != user.id:
+        raise HTTPException(status_code=403, detail="Not authorized")
+
+    if order.payment_confirmed_at is not None or (order.status or "").lower() in (
+        "paid", "pagado", "en_preparacion", "pendiente_envio", "enviado", "completado"
+    ):
+        raise HTTPException(status_code=400, detail="Order is already paid")
+
+    authoritative_amount = round(float(order.total_cop or 0.0), 2)
+    if authoritative_amount <= 0:
+        raise HTTPException(status_code=400, detail="Invalid order amount")
+
     tx = PaymentTransaction(
-        order_id=payload.order_id,
+        order_id=order.id,
         provider=payload.provider,
-        amount=payload.amount,
+        amount=authoritative_amount,
         currency=payload.currency,
         idempotency_key=payload.idempotency_key,
         metadata_json=payload.metadata,
@@ -127,9 +140,9 @@ def create_payment(payload: CreatePaymentRequest, db: Session = Depends(get_db),
         frontend_url = os.getenv("FRONTEND_URL", "https://tuempresainternacional.com")
         
         currency = payload.currency or "COP"
-        amount_in_cents = int(payload.amount * 100)
+        amount_in_cents = int(round(authoritative_amount * 100))
         reference = f"TEI-{tx.id}"
-        redirect_url = f"{frontend_url}/order-confirmation/{payload.order_id}"
+        redirect_url = f"{frontend_url}/order-confirmation/{order.id}"
         
         # Calculate integrity signature if secret exists
         signature = None
@@ -140,52 +153,49 @@ def create_payment(payload: CreatePaymentRequest, db: Session = Depends(get_db),
         # Prefill customer and shipping data from order or user
         customer_data = {}
         shipping_address_data = {}
-        order = None
-        if payload.order_id:
-            order = db.query(Order).filter(Order.id == payload.order_id).first()
-            if order:
-                # Guest checkout
-                if order.guest_info:
-                    import json
-                    try:
-                        guest_data = json.loads(order.guest_info)
-                        if isinstance(guest_data, dict):
-                            customer_data["email"] = guest_data.get("email")
-                            customer_data["full-name"] = guest_data.get("name")
-                            customer_data["phone-number"] = guest_data.get("phone")
-                    except Exception:
-                        pass
+        if order:
+            # Guest checkout
+            if order.guest_info:
+                import json
+                try:
+                    guest_data = json.loads(order.guest_info)
+                    if isinstance(guest_data, dict):
+                        customer_data["email"] = guest_data.get("email")
+                        customer_data["full-name"] = guest_data.get("name")
+                        customer_data["phone-number"] = guest_data.get("phone")
+                except Exception:
+                    pass
+            
+            # Registered user checkout
+            if not customer_data.get("email") and order.user_id:
+                user_record = db.query(User).filter(User.id == order.user_id).first()
+                if user_record:
+                    customer_data["email"] = user_record.email
+                    customer_data["full-name"] = f"{user_record.first_name or ''} {user_record.last_name or ''}".strip() or user_record.name or user_record.username
+                    customer_data["phone-number"] = user_record.phone
+                    if user_record.document_id:
+                        customer_data["legal-id"] = user_record.document_id
+                        customer_data["legal-id-type"] = user_record.document_type or "CC"
+            
+            # Shipping address prefill
+            if order.shipping_type == "delivery" and order.shipping_address:
+                shipping_address_data["address-line-1"] = order.shipping_address
+                shipping_address_data["country"] = "CO"
                 
-                # Registered user checkout
-                if not customer_data.get("email") and order.user_id:
+                # Try to get city/region from user
+                if order.user_id:
                     user_record = db.query(User).filter(User.id == order.user_id).first()
                     if user_record:
-                        customer_data["email"] = user_record.email
-                        customer_data["full-name"] = f"{user_record.first_name or ''} {user_record.last_name or ''}".strip() or user_record.name or user_record.username
-                        customer_data["phone-number"] = user_record.phone
-                        if user_record.document_id:
-                            customer_data["legal-id"] = user_record.document_id
-                            customer_data["legal-id-type"] = user_record.document_type or "CC"
+                        shipping_address_data["city"] = user_record.city or "Bogota"
+                        shipping_address_data["region"] = user_record.province or "Cundinamarca"
+                        shipping_address_data["phone-number"] = user_record.phone or customer_data.get("phone-number") or "3000000000"
                 
-                # Shipping address prefill
-                if order.shipping_type == "delivery" and order.shipping_address:
-                    shipping_address_data["address-line-1"] = order.shipping_address
-                    shipping_address_data["country"] = "CO"
-                    
-                    # Try to get city/region from user
-                    if order.user_id:
-                        user_record = db.query(User).filter(User.id == order.user_id).first()
-                        if user_record:
-                            shipping_address_data["city"] = user_record.city or "Bogota"
-                            shipping_address_data["region"] = user_record.province or "Cundinamarca"
-                            shipping_address_data["phone-number"] = user_record.phone or customer_data.get("phone-number") or "3000000000"
-                    
-                    if not shipping_address_data.get("city"):
-                        shipping_address_data["city"] = "Bogota"
-                    if not shipping_address_data.get("region"):
-                        shipping_address_data["region"] = "Cundinamarca"
-                    if not shipping_address_data.get("phone-number"):
-                        shipping_address_data["phone-number"] = customer_data.get("phone-number") or "3000000000"
+                if not shipping_address_data.get("city"):
+                    shipping_address_data["city"] = "Bogota"
+                if not shipping_address_data.get("region"):
+                    shipping_address_data["region"] = "Cundinamarca"
+                if not shipping_address_data.get("phone-number"):
+                    shipping_address_data["phone-number"] = customer_data.get("phone-number") or "3000000000"
             
         # Construct Checkout Redirect URL
         from urllib.parse import urlencode
@@ -289,12 +299,12 @@ async def payments_webhook(request: Request, db: Session = Depends(get_db)):
         if reference and reference.startswith("TEI-"):
             try:
                 tx_id = int(reference.replace("TEI-", ""))
-                tx = db.query(PaymentTransaction).filter(PaymentTransaction.id == tx_id).first()
+                tx = db.query(PaymentTransaction).filter(PaymentTransaction.id == tx_id).with_for_update().first()
             except ValueError:
                 pass
                 
         if not tx and wompi_id:
-            tx = db.query(PaymentTransaction).filter(PaymentTransaction.provider_payment_id == str(wompi_id)).first()
+            tx = db.query(PaymentTransaction).filter(PaymentTransaction.provider_payment_id == str(wompi_id)).with_for_update().first()
             
         # Si no encontramos la transacción, crear una genérica
         if not tx:
@@ -319,9 +329,25 @@ async def payments_webhook(request: Request, db: Session = Depends(get_db)):
             db.refresh(tx)
             return {"status": "created", "payment_id": tx.id}
             
-        # Si el evento ya fue procesado, retornar temprano
-        if event_id and tx.processed_event_id == event_id:
+        # Si el evento ya fue procesado o la transacción ya fue liquidada, retornar temprano
+        if (event_id and tx.processed_event_id == event_id) or tx.status == "success":
             return {"status": "ignored", "reason": "event already processed"}
+
+        # Validar que el monto pagado cubra el total real de la orden antes de aprobar
+        if wompi_status == "APPROVED" and tx.order_id:
+            order_check = db.query(Order).filter(Order.id == tx.order_id).first()
+            if order_check:
+                paid_cents = int(transaction_data.get("amount_in_cents") or 0)
+                expected_cents = int(round(float(order_check.total_cop or 0.0) * 100))
+                if expected_cents > 0 and paid_cents < expected_cents - 100:
+                    tx.status = "amount_mismatch"
+                    tx.provider_payment_id = str(wompi_id) if wompi_id else tx.provider_payment_id
+                    tx.processed_event_id = event_id
+                    tx.raw_payload = payload
+                    db.add(tx)
+                    db.commit()
+                    logger.error(f"Wompi amount mismatch for Order #{order_check.id}: paid={paid_cents}, expected={expected_cents}")
+                    return {"status": "rejected", "reason": "amount_mismatch"}
             
         # Actualizar campos
         tx.provider_payment_id = str(wompi_id) if wompi_id else tx.provider_payment_id
@@ -494,13 +520,15 @@ async def payments_webhook(request: Request, db: Session = Depends(get_db)):
 
 
 @router.get("/api/payments/breb/qr/{order_id}")
-async def get_breb_qr(order_id: int, db: Session = Depends(get_db)):
+async def get_breb_qr(order_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
     """Genera o recupera un QR Bre-B para un pedido.
     Usa bancolombia_service (demo hasta que lleguen las credenciales).
     """
     order = db.query(Order).filter(Order.id == order_id).first()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
+    if not getattr(user, "is_admin", False) and order.user_id != user.id:
+        raise HTTPException(status_code=403, detail="Not authorized")
 
     from backend.services.bancolombia_service import create_qr_payment
     result = create_qr_payment(order.id, order.total_cop or 0.0)

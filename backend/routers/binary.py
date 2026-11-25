@@ -1,3 +1,4 @@
+from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from typing import List
@@ -8,7 +9,9 @@ from backend.database.connection import get_db
 from backend.mlm.services.binary_service import register_in_binary_global, activate_binary_global, check_expirations
 from backend.mlm.services.arrival_service import apply_arrival_bonus_rules
 from backend.mlm.services.activation_service import process_activation
+from backend.mlm.services.plan_loader import PLANS_DIR
 from backend.database.models.user import User
+from backend.utils.auth import get_current_user, require_superadmin, require_owner_or_admin
 
 router = APIRouter(prefix="/binary", tags=["Binary"])
 
@@ -20,8 +23,13 @@ class BinaryRequest(BaseModel):
 
 
 @router.post("/pre-register/{user_id}")
-def pre_register_user(user_id: int, db: Session = Depends(get_db)):
-    """Pre-register a user in the Binary Global 2x2 plan."""
+def pre_register_user(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Pre-register a user in the Binary Global 2x2 plan (Superadmin only)."""
+    require_superadmin(current_user)
     try:
         member = register_in_binary_global(db, user_id)
         return {
@@ -33,8 +41,13 @@ def pre_register_user(user_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=400, detail=str(e))
 
 @router.post("/activate-global/{user_id}")
-def activate_global_user(user_id: int, db: Session = Depends(get_db)):
-    """Activate a user in the Binary Global plan (confirm payment)."""
+def activate_global_user(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Activate a user in the Binary Global plan (Superadmin only)."""
+    require_superadmin(current_user)
     try:
         activate_binary_global(db, user_id)
         return {"message": "User activated in Binary Global"}
@@ -42,8 +55,12 @@ def activate_global_user(user_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=400, detail=str(e))
 
 @router.post("/run-expirations")
-def run_expiration_check(db: Session = Depends(get_db)):
-    """Manually trigger expiration check for testing."""
+def run_expiration_check(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Manually trigger expiration check (Superadmin only)."""
+    require_superadmin(current_user)
     try:
         check_expirations(db)
         return {"message": "Expiration check completed"}
@@ -51,8 +68,13 @@ def run_expiration_check(db: Session = Depends(get_db)):
         raise HTTPException(status_code=500, detail=str(e))
 
 @router.get("/global/{user_id}")
-def get_global_status(user_id: int, db: Session = Depends(get_db)):
+def get_global_status(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """Get user status in Binary Global 2x2."""
+    require_owner_or_admin(current_user, user_id)
     from backend.database.models.binary_global import BinaryGlobalMember
     member = db.query(BinaryGlobalMember).filter(BinaryGlobalMember.user_id == user_id).first()
     if not member:
@@ -75,8 +97,13 @@ def get_global_status(user_id: int, db: Session = Depends(get_db)):
 
 
 @router.get("/global/stats/{user_id}")
-def get_global_stats(user_id: int, db: Session = Depends(get_db)):
+def get_global_stats(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """Get detailed statistics for user's Binary Global network."""
+    require_owner_or_admin(current_user, user_id)
     from backend.database.models.binary_global import BinaryGlobalMember, BinaryGlobalCommission
     from datetime import datetime
     
@@ -99,44 +126,52 @@ def get_global_stats(user_id: int, db: Session = Depends(get_db)):
         else:
             cycle_start = datetime(now.year, now.month - 1, 28)
     
+    # 1. Single recursive query to count ACTIVE members at all levels (1..21)
+    level_rows = db.execute(text("""
+        WITH RECURSIVE downline AS (
+            SELECT id, user_id, upline_id, 0 as depth
+            FROM binary_global_members
+            WHERE user_id = :user_id
+            
+            UNION ALL
+            
+            SELECT m.id, m.user_id, m.upline_id, d.depth + 1
+            FROM binary_global_members m
+            INNER JOIN downline d ON m.upline_id = d.id
+            WHERE d.depth < 21
+        )
+        SELECT d.depth, COUNT(d.id) as count
+        FROM downline d
+        JOIN binary_global_members m ON d.id = m.id
+        WHERE d.depth >= 1 AND m.is_active = true
+        GROUP BY d.depth
+    """), {"user_id": user_id}).fetchall()
+    counts_by_level = {row[0]: int(row[1]) for row in level_rows}
+
+    # 2. Single grouped query to sum earnings per level for the current cycle
+    earnings_rows = (
+        db.query(
+            BinaryGlobalCommission.level,
+            func.sum(BinaryGlobalCommission.commission_amount),
+        )
+        .filter(
+            BinaryGlobalCommission.user_id == user_id,
+            BinaryGlobalCommission.paid_at >= cycle_start,
+        )
+        .group_by(BinaryGlobalCommission.level)
+        .all()
+    )
+    earnings_by_level = {lvl: float(amt or 0.0) for lvl, amt in earnings_rows}
+
     for level in range(1, 22):  # Levels 1-21
-        # Count ACTIVE members at this level in user's network
-        level_members = db.execute(text("""
-            WITH RECURSIVE downline AS (
-                SELECT id, user_id, upline_id, 0 as depth
-                FROM binary_global_members
-                WHERE user_id = :user_id
-                
-                UNION ALL
-                
-                SELECT m.id, m.user_id, m.upline_id, d.depth + 1
-                FROM binary_global_members m
-                INNER JOIN downline d ON m.upline_id = d.id
-                WHERE d.depth < :target_level
-            )
-            SELECT COUNT(d.id) as count
-            FROM downline d
-            JOIN binary_global_members m ON d.id = m.id
-            WHERE d.depth = :target_level AND m.is_active = true
-        """), {"user_id": user_id, "target_level": level}).fetchone()
-        
-        count = level_members[0] if level_members else 0
+        count = counts_by_level.get(level, 0)
         total_members_in_network += count
         
         # Calculate earnings for this level (only odd levels pay)
         pays = level % 2 == 1 and level >= 3
         commission_rate = 1.00 if level >= 15 else 0.50
         
-        # Get actual earnings from this level this cycle
-        earned_this_year = 0.0
-        
-        if pays:
-            earnings = db.query(func.sum(BinaryGlobalCommission.commission_amount)).filter(
-                BinaryGlobalCommission.user_id == user_id,
-                BinaryGlobalCommission.level == level,
-                BinaryGlobalCommission.paid_at >= cycle_start
-            ).scalar()
-            earned_this_year = float(earnings) if earnings else 0.0
+        earned_this_year = earnings_by_level.get(level, 0.0) if pays else 0.0
         
         level_stats.append({
             "level": level,
@@ -213,13 +248,18 @@ class ArrivalRequest(BaseModel):
 
 
 @router.post("/arrival", response_model=List[dict])
-def arrival_trigger(payload: ArrivalRequest, db: Session = Depends(get_db)):
-    """Trigger arrival bonus processing for a newly entered member.
-
-    Example body:
-    { "new_user_id": 42, "plan_file": "binario_global/plan_template.yml" }
-    """
+def arrival_trigger(
+    payload: ArrivalRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Trigger arrival bonus processing for a newly entered member (Superadmin only)."""
+    require_superadmin(current_user)
     plan_file = payload.plan_file or "binario_global/plan_template.yml"
+    plans_root = PLANS_DIR.resolve()
+    candidate = (plans_root / plan_file).resolve()
+    if ".." in Path(plan_file).parts or not candidate.is_relative_to(plans_root) or candidate.suffix.lower() not in (".yml", ".yaml"):
+        raise HTTPException(status_code=400, detail="Invalid plan_file path")
     try:
         commissions = apply_arrival_bonus_rules(db, payload.new_user_id, plan_file=plan_file)
     except ValueError as e:
@@ -239,237 +279,6 @@ def arrival_trigger(payload: ArrivalRequest, db: Session = Depends(get_db)):
         })
 
     return result
-
-
-
-
-
-@router.post("/debug-fix-commissions/{user_id}")
-def debug_fix_commissions(user_id: int, db: Session = Depends(get_db)):
-    """
-    Debug endpoint to check and fix missing commissions for a user in Binary Global.
-    Scans odd levels >= 3 and ensures a commission record exists for each active member.
-    """
-    from backend.database.models.binary_global import BinaryGlobalMember, BinaryGlobalCommission
-    from datetime import datetime
-    
-    # 1. Get Root Member
-    root_member = db.query(BinaryGlobalMember).filter(BinaryGlobalMember.user_id == user_id).first()
-    if not root_member:
-        raise HTTPException(status_code=404, detail="User not found in Binary Global")
-    
-    current_year = datetime.utcnow().year
-    fixed_count = 0
-    details = []
-
-    # 2. Iterate odd levels from 3 to 21
-    for level in range(3, 22, 2): # 3, 5, 7, ... 21
-        # Find all members at this level (relative depth)
-        
-        # Recursive query to find descendants at specific depth
-        level_members = db.execute(text("""
-            WITH RECURSIVE downline AS (
-                SELECT id, user_id, upline_id, 0 as depth
-                FROM binary_global_members
-                WHERE id = :root_id
-                
-                UNION ALL
-                
-                SELECT m.id, m.user_id, m.upline_id, d.depth + 1
-                FROM binary_global_members m
-                INNER JOIN downline d ON m.upline_id = d.id
-                WHERE d.depth < :target_level
-            )
-            SELECT d.id, d.user_id, m.is_active 
-            FROM downline d
-            JOIN binary_global_members m ON d.id = m.id
-            WHERE d.depth = :target_level
-        """), {"root_id": root_member.id, "target_level": level}).fetchall()
-
-        if not level_members:
-            continue
-            
-        commission_rate = 1.00 if level >= 15 else 0.50
-        
-        for m in level_members:
-            # m[0]=id, m[1]=user_id, m[2]=is_active
-            descendant_member_id = m[0]
-            is_active = m[2]
-            
-            if not is_active:
-                continue # SKIP INACTIVE MEMBERS
-            
-            # Check if commission exists
-            exists = db.query(BinaryGlobalCommission).filter(
-                BinaryGlobalCommission.user_id == user_id,
-                BinaryGlobalCommission.member_id == descendant_member_id,
-                BinaryGlobalCommission.year == current_year
-            ).first()
-            
-            if not exists:
-                # FIX: Create missing commission
-                new_comm = BinaryGlobalCommission(
-                    user_id=user_id,
-                    member_id=descendant_member_id,
-                    level=level,
-                    commission_amount=commission_rate,
-                    year=current_year,
-                    paid_at=datetime.utcnow()
-                )
-                db.add(new_comm)
-                fixed_count += 1
-                details.append(f"Fixed missing commission from member {descendant_member_id} at level {level} (${commission_rate})")
-    
-    if fixed_count > 0:
-        db.commit()
-        return {"status": "fixed", "count": fixed_count, "details": details}
-    else:
-        return {"status": "ok", "message": "No missing commissions found", "details": []}
-
-@router.delete("/debug-clean-inactive-commissions")
-def debug_clean_inactive_commissions(db: Session = Depends(get_db)):
-    """
-    Removes commissions paid for inactive members (cleanup of previous bug).
-    """
-    from backend.database.models.binary_global import BinaryGlobalMember, BinaryGlobalCommission
-    
-    # Find commissions where member is NOT active
-    bad_commissions = db.query(BinaryGlobalCommission).join(
-        BinaryGlobalMember, BinaryGlobalCommission.member_id == BinaryGlobalMember.id
-    ).filter(BinaryGlobalMember.is_active == False).all()
-    
-    deleted_count = 0
-    details = []
-    
-    for c in bad_commissions:
-        db.delete(c)
-        deleted_count += 1
-        details.append(f"Deleted Comm ID {c.id} for Member {c.member_id} (Inactive)")
-        
-    if deleted_count > 0:
-        db.commit()
-    
-    return {"status": "cleaned", "count": deleted_count, "details": details}
-
-@router.get("/debug-binary-levels/{user_id}")
-
-def debug_binary_levels(user_id: int, db: Session = Depends(get_db)):
-    """
-    Debug endpoint to list members at specific levels (3, 4, 5, 6) 
-    to verify their depth relative to the user.
-    """
-    from backend.database.models.binary_global import BinaryGlobalMember
-    from backend.database.models.user import User
-    
-    root_member = db.query(BinaryGlobalMember).filter(BinaryGlobalMember.user_id == user_id).first()
-    if not root_member:
-        raise HTTPException(status_code=404, detail="User not found in Binary Global")
-    
-    results = {}
-    
-    # Check levels 3, 4, 5, 6
-    for level in [3, 4, 5, 6]:
-        level_members = db.execute(text("""
-            WITH RECURSIVE downline AS (
-                SELECT id, user_id, upline_id, 0 as depth
-                FROM binary_global_members
-                WHERE id = :root_id
-                
-                UNION ALL
-                
-                SELECT m.id, m.user_id, m.upline_id, d.depth + 1
-                FROM binary_global_members m
-                INNER JOIN downline d ON m.upline_id = d.id
-                WHERE d.depth < :target_level
-            )
-            SELECT d.user_id, u.username
-            FROM downline d
-            JOIN users u ON d.user_id = u.id
-            WHERE d.depth = :target_level
-        """), {"root_id": root_member.id, "target_level": level}).fetchall()
-        
-        # Format: "Username (ID)"
-        members_list = [f"{m.username} ({m.user_id})" for m in level_members]
-        results[f"Level {level}"] = members_list
-        
-    return results
-
-
-@router.get("/debug-trace/{username}")
-def debug_trace_upline(username: str, db: Session = Depends(get_db)):
-    """
-    Traces the upline chain from a given username up to the root.
-    Returns the list of ancestors with their depth.
-    """
-    from backend.database.models.binary_global import BinaryGlobalMember
-    from backend.database.models.user import User
-    
-    # Get Target User
-    user = db.query(User).filter(User.username == username).first()
-    if not user:
-        raise HTTPException(status_code=404, detail=f"User {username} not found")
-        
-    member = db.query(BinaryGlobalMember).filter(BinaryGlobalMember.user_id == user.id).first()
-    if not member:
-        raise HTTPException(status_code=404, detail="User not in Binary Global")
-        
-    chain = []
-    current_member = member
-    depth = 0
-    
-    while current_member:
-        # Get username
-        u = db.query(User).filter(User.id == current_member.user_id).first()
-        uname = u.username if u else "Unknown"
-        
-        chain.append({
-            "depth": depth,
-            "user_id": current_member.user_id,
-            "username": uname,
-            "member_id": current_member.id,
-            "upline_id": current_member.upline_id
-        })
-        
-        if not current_member.upline_id:
-            break
-            
-        # Move up
-        current_member = db.query(BinaryGlobalMember).filter(BinaryGlobalMember.id == current_member.upline_id).first()
-        depth += 1
-        
-        if depth > 100: # Safety break
-            break
-            
-    return {"chain": chain}
-
-
-@router.get("/debug-map-users")
-def debug_map_users(db: Session = Depends(get_db)):
-    """
-    Debug endpoint to list IDs for key users to verifying mapping.
-    """
-    from backend.database.models.binary_global import BinaryGlobalMember
-    from backend.database.models.user import User
-    
-    targets = ["admin", "Sembradores", "Gerbraja", "Gerbraja1", "Dianismarcas", "AlexisBM", "Mafecitasilva", "Danicr", "Mercam"]
-    results = []
-    
-    for t in targets:
-        user = db.query(User).filter(User.username == t).first()
-        if not user:
-            results.append({"username": t, "status": "NOT FOUND"})
-            continue
-            
-        mem = db.query(BinaryGlobalMember).filter(BinaryGlobalMember.user_id == user.id).first()
-        
-        results.append({
-            "username": t,
-            "user_id": user.id,
-            "member_id": mem.id if mem else None,
-            "upline_id": mem.upline_id if mem else None
-        })
-        
-    return results
 
 
 

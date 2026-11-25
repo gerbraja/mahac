@@ -1,21 +1,20 @@
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 from sqlalchemy import text
-from typing import List
+from typing import List, Optional
 from datetime import datetime, timedelta
 from backend.database.connection import get_db
-from backend.schemas.order import OrderCreate, OrderOut
+from backend.schemas.order import OrderCreate, OrderOut, OrderStatusUpdate
 from backend.services.order_service import create_order
-from backend.utils.auth import get_current_user
+from backend.utils.auth import get_current_user, get_current_user_optional, require_superadmin, verify_country_admin_scope
 from backend.database.models.order import Order
 from backend.database.models.order_item import OrderItem
 from backend.database.models.payment_transaction import PaymentTransaction
+from backend.database.models.user import User
 from backend.utils.email_service import send_order_invoice_email
 
 router = APIRouter(prefix="/api/orders", tags=["Orders"])
 
-
-from backend.utils.auth import get_current_user_optional
 
 @router.get("/ping-delete")
 def ping_delete():
@@ -40,8 +39,6 @@ def create_order_endpoint(payload: OrderCreate, db: Session = Depends(get_db), c
         manual_methods = ["Consignación Bancaria", "Transferencia Bancaria", "Bank Transfer", "Manual", "Consignacion", "bank", "binance", "other", "breb", "pickup"]
         if payload.payment_method in manual_methods:
             try:
-            
-                
                 # Check if one already exists (unlikely for new order, but safe)
                 existing_tx = db.query(PaymentTransaction).filter(PaymentTransaction.order_id == order.id).first()
                 if not existing_tx:
@@ -84,43 +81,37 @@ def create_order_endpoint(payload: OrderCreate, db: Session = Depends(get_db), c
 
 @router.get("/my", response_model=List[OrderOut])
 def my_orders(db: Session = Depends(get_db), current_user=Depends(get_current_user)):
-    orders = db.query(Order).filter(Order.user_id == current_user.id).order_by(Order.created_at.desc()).all()
+    orders = (
+        db.query(Order)
+        .options(selectinload(Order.items))
+        .filter(Order.user_id == current_user.id)
+        .order_by(Order.created_at.desc())
+        .all()
+    )
     return orders
 
-
-from typing import Optional
-from backend.database.models.user import User
-from backend.database.models.order_item import OrderItem
 
 @router.get("/", response_model=List[OrderOut])
 def list_orders(country: Optional[str] = None, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
     """Lista todas las órdenes (para el admin). Filtrado opcional por país."""
     if not getattr(current_user, "is_admin", False):
         raise HTTPException(status_code=403, detail="Solo administradores pueden listar todos los pedidos")
-    query = db.query(Order).order_by(Order.created_at.desc())
+    query = db.query(Order).options(selectinload(Order.items)).order_by(Order.created_at.desc())
     
     # Enforce Country Admin constraints
     if current_user and getattr(current_user, 'admin_role', None) == 'country_admin' and getattr(current_user, 'admin_country', None):
         country = current_user.admin_country
 
     if country and country != 'Todos':
-        # Find users in that country to filter their orders
-        # Un join con User sería ideal, pero usando in_ es más simple para parches rápidos:
-        users_in_country = db.query(User.id).filter(User.country == country).all()
-        user_ids = [u[0] for u in users_in_country]
-        query = query.filter(Order.user_id.in_(user_ids))
+        query = query.join(User, Order.user_id == User.id).filter(User.country == country)
         
     orders = query.all()
-    # Populate items
-    for o in orders:
-        items = db.query(OrderItem).filter(OrderItem.order_id == o.id).all()
-        o.items = items
     return orders
 
 
 @router.get("/{order_id}", response_model=OrderOut)
 def get_order(order_id: int, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
-    order = db.query(Order).filter(Order.id == order_id).first()
+    order = db.query(Order).options(selectinload(Order.items)).filter(Order.id == order_id).first()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
     if order.user_id != current_user.id and not getattr(current_user, "is_admin", False):
@@ -158,15 +149,9 @@ def delete_order(order_id: int, db: Session = Depends(get_db), current_user=Depe
     db.query(PaymentTransaction).filter(PaymentTransaction.order_id == order.id).delete()
     db.delete(order)
 
-
-
     db.commit()
     return {"success": True, "message": "Pedido eliminado correctamente"}
 
-
-from backend.database.models.user import User
-from datetime import datetime
-from backend.schemas.order import OrderStatusUpdate
 
 @router.put("/{order_id}/status")
 async def update_order_status(
@@ -217,7 +202,6 @@ async def update_order_status(
     # Trigger Siigo Invoicing upon dispatch (enviado) or completion (completado)
     if payload.status in ["enviado", "completado"] and not order.siigo_invoice_id and order.user_id:
         try:
-            from backend.database.models.user import User
             from backend.services.siigo_service import emit_invoice as emit_siigo_invoice
             user_record = db.query(User).filter(User.id == order.user_id).first()
             if user_record:
@@ -229,7 +213,6 @@ async def update_order_status(
 
     # EMAIL TRIGGER: Send Invoice/Shipping confirmation
     if payload.status == "completado" and order.user_id:
-        from backend.database.models.user import User
         user = db.query(User).filter(User.id == order.user_id).first()
         if user and user.email:
             # Prepare data for email
@@ -251,10 +234,6 @@ async def update_order_status(
     # TRIGGER: Distribute commissions (Centralized Logic)
     if payload.status in ["pendiente_envio", "enviado", "completado"] and old_status == "reservado":
         try:
-            # Calculate Total PV and Activation Flag manually since we don't have the helper handy here
-            # But wait, `process_post_payment_commissions` takes raw values.
-            # We can reuse the logic to extract them from order.
-            
             is_activation = False
             total_pv = 0
             total_direct_bonus = 0
@@ -281,6 +260,7 @@ async def update_order_status(
             print(f"Error distributing commissions for order {order.id}: {e}")
     
     return {"ok": True, "order_id": order.id, "status": order.status, "tracking_number": order.tracking_number}
+
 @router.post("/{order_id}/confirm-payment")
 def confirm_order_payment(
     order_id: int, 
@@ -296,13 +276,24 @@ def confirm_order_payment(
     """
     if not getattr(current_user, "is_admin", False):
         raise HTTPException(status_code=403, detail="Not authorized")
+
+    order = db.query(Order).filter(Order.id == order_id).first()
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+
+    if getattr(current_user, "admin_role", "") == "country_admin":
+        order_user = db.query(User).filter(User.id == order.user_id).first() if order.user_id else None
+        verify_country_admin_scope(current_user, order_user.country if order_user else None)
+
+    if order.payment_confirmed_at is not None:
+        raise HTTPException(status_code=400, detail="Order payment already confirmed")
     
     from backend.mlm.services.payment_service import process_successful_payment
     try:
         process_successful_payment(db, order_id)
         
         # Reload order to get new status
-        order = db.query(Order).filter(Order.id == order_id).first()
+        db.refresh(order)
         return {"success": True, "new_status": order.status}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -310,18 +301,15 @@ def confirm_order_payment(
 @router.delete("/cleanup/old")
 def cleanup_old_orders(db: Session = Depends(get_db), current_user=Depends(get_current_user)):
     """
-    Bulk delete orders that are 'reservado' and older than 7 days.
+    Bulk delete orders that are 'reservado' and older than 7 days (Superadmin only).
     Manually handles cleanup of related OrderItems and PaymentTransactions.
     """
-    if not getattr(current_user, "is_admin", False):
-        raise HTTPException(status_code=403, detail="Not authorized")
+    require_superadmin(current_user)
 
     # 7 days ago
     cutoff_date = datetime.utcnow() - timedelta(days=7)
     
     # 1. Find candidates
-    # We limit to 50 at a time to avoid timeout if there are thousands, 
-    # but user loop can call again. 
     orders_to_delete = db.query(Order).filter(
         Order.status == "reservado",
         Order.created_at < cutoff_date
@@ -332,13 +320,10 @@ def cleanup_old_orders(db: Session = Depends(get_db), current_user=Depends(get_c
 
     count = 0
     from backend.database.models.product import Product
-
-
     
     try:
         for order in orders_to_delete:
             # A. Restore Stock
-            # (Re-query items to be safe or use relationship)
             for item in order.items:
                 product = db.query(Product).filter(Product.id == item.product_id).first()
                 if product:
@@ -352,8 +337,6 @@ def cleanup_old_orders(db: Session = Depends(get_db), current_user=Depends(get_c
             
             # D. Delete Order
             db.delete(order)
-
-
 
             count += 1
             

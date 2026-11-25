@@ -1,5 +1,5 @@
 import re
-from pydantic import BaseModel, validator
+from pydantic import BaseModel, Field, validator
 from typing import Optional
 from datetime import datetime
 
@@ -98,8 +98,8 @@ class TripCreate(BaseModel):
     destination_lat: float
     destination_lon: float
     destination_address: Optional[str] = None
-    distance_km: Optional[float] = None
-    proposed_price: float
+    distance_km: Optional[float] = Field(None, ge=0, le=5000)
+    proposed_price: float = Field(..., gt=0, le=50_000_000)
     payment_method: Optional[str] = "cash" # "cash" o "tei_bank"
 
 class TripResponse(TripCreate):
@@ -128,12 +128,12 @@ class DriverStatusUpdate(BaseModel):
 
 class TripCounterOfferRequest(BaseModel):
     trip_id: int
-    amount: float
+    amount: float = Field(..., gt=0, le=50_000_000)
 
 class PassengerAcceptOfferRequest(BaseModel):
     trip_id: int
     driver_id: int
-    price: float
+    price: float = Field(..., gt=0, le=50_000_000)
 
 class PassengerRejectOfferRequest(BaseModel):
     trip_id: int

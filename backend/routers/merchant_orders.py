@@ -1,13 +1,18 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
+from sqlalchemy import func
 from pydantic import BaseModel
+from datetime import datetime, timedelta
+from typing import Optional
 import logging
+import os
+import hmac
 
 from backend.database.connection import get_db
 from backend.database.models.merchant import Merchant
 from backend.database.models.merchant_order import MerchantOrder, MerchantOrderStatus
 from backend.database.models.user import User
-from backend.utils.auth import get_current_user
+from backend.utils.auth import get_current_user, get_current_user_optional
 from backend.routers.merchants import get_current_merchant
 
 logger = logging.getLogger(__name__)
@@ -135,21 +140,32 @@ def rate_order(order_id: int, data: RateMerchantRequest, db: Session = Depends(g
 
 
 @router.post("/cron/release-escrow")
-def cron_release_escrow(db: Session = Depends(get_db)):
+def cron_release_escrow(
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: Optional[User] = Depends(get_current_user_optional),
+):
     """
     Este endpoint debe ser llamado por un Cron Job cada hora.
     Busca todas las órdenes 'delivered_pending_release' cuyo 'release_at' ya pasó y libera los fondos.
     """
+    cron_secret = os.getenv("CRON_SECRET", "")
+    req_secret = request.headers.get("x-cron-secret", "")
+    is_admin = bool(current_user and getattr(current_user, "is_admin", False))
+    has_valid_cron_secret = bool(cron_secret and req_secret and hmac.compare_digest(req_secret, cron_secret))
+    if not is_admin and not has_valid_cron_secret:
+        raise HTTPException(status_code=403, detail="Not authorized to run escrow release cron")
+
     orders_to_release = db.query(MerchantOrder).filter(
         MerchantOrder.status == MerchantOrderStatus.delivered_pending_release,
         MerchantOrder.release_at <= datetime.utcnow()
-    ).all()
+    ).with_for_update().all()
     
     released_count = 0
     
     for order in orders_to_release:
         if order.payment_mode == "escrow":
-            merchant_user = db.query(User).filter(User.id == order.merchant.user_id).first()
+            merchant_user = db.query(User).filter(User.id == order.merchant.user_id).with_for_update().first()
             if merchant_user:
                 EXCHANGE_RATE = 4500.0
                 total_cop = order.total_amount_cop + order.shipping_cost_cop

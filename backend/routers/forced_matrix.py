@@ -10,6 +10,7 @@ from backend.database.models.matrix import MatrixMember, MatrixCommission
 from backend.database.models.forced_matrix import ForcedMatrixMember
 from backend.database.models.user import User
 from backend.mlm.services.matrix_service import MatrixService
+from backend.utils.auth import get_current_user, require_owner_or_admin
 from datetime import datetime
 from typing import Optional
 
@@ -48,10 +49,15 @@ MATRIX_CONFIG = {
 }
 
 @router.get("/status/{user_id}")
-def get_forced_matrix_status(user_id: int, db: Session = Depends(get_db)):
+def get_forced_matrix_status(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """
     Get user's status across all 9 matrices (Mapped from DB IDs)
     """
+    require_owner_or_admin(current_user, user_id)
     # Query all memberships for this user in Matrix table
     memberships = db.query(MatrixMember).filter(
         MatrixMember.user_id == user_id,
@@ -89,10 +95,15 @@ def get_forced_matrix_status(user_id: int, db: Session = Depends(get_db)):
     return result
 
 @router.get("/stats/{user_id}")
-def get_forced_matrix_stats(user_id: int, db: Session = Depends(get_db)):
+def get_forced_matrix_stats(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """
     Get detailed statistics for all matrices (Mapped)
     """
+    require_owner_or_admin(current_user, user_id)
     stats = {
         "user_id": user_id,
         "matrices": {}, # Frontend expects object keyed by ID or array? MatrixView.jsx: matrixStats.matrices?.[matrixId]
@@ -106,45 +117,77 @@ def get_forced_matrix_stats(user_id: int, db: Session = Depends(get_db)):
     # Fix: Frontend expects `matrices` to be an object keyed by Level ID (1, 2, 3...) based on `MatrixView.jsx` usage
     # "const statsData = matrixStats.matrices?.[matrixId] || {};"
     
+    # 1. Fetch all memberships for this user across the 9 matrices in a single query
+    valid_matrix_ids = list(LEVEL_TO_ID.values())
+    user_memberships = (
+        db.query(MatrixMember)
+        .filter(
+            MatrixMember.user_id == user_id,
+            MatrixMember.matrix_id.in_(valid_matrix_ids),
+        )
+        .all()
+    )
+    member_by_matrix = {m.matrix_id: m for m in user_memberships}
+    root_member_ids = [m.id for m in user_memberships]
+
+    # 2. Fetch all direct children (Level 2) for those root memberships in a single query
+    children_by_upline = {}
+    all_child_ids = []
+    child_to_root = {}
+    if root_member_ids:
+        children_rows = (
+            db.query(MatrixMember.id, MatrixMember.upline_id)
+            .filter(MatrixMember.upline_id.in_(root_member_ids))
+            .all()
+        )
+        for cid, up_id in children_rows:
+            children_by_upline[up_id] = children_by_upline.get(up_id, 0) + 1
+            all_child_ids.append(cid)
+            child_to_root[cid] = up_id
+
+    # 3. Fetch all grandchildren (Level 3) counts in a single query
+    grandchildren_by_root = {}
+    if all_child_ids:
+        gc_rows = (
+            db.query(MatrixMember.upline_id, func.count(MatrixMember.id))
+            .filter(MatrixMember.upline_id.in_(all_child_ids))
+            .group_by(MatrixMember.upline_id)
+            .all()
+        )
+        for child_id, cnt in gc_rows:
+            r_id = child_to_root.get(child_id)
+            if r_id is not None:
+                grandchildren_by_root[r_id] = grandchildren_by_root.get(r_id, 0) + int(cnt or 0)
+
+    # 4. Fetch all matrix commission sums grouped by matrix_id in a single query
+    earnings_by_matrix = {}
+    try:
+        comm_rows = (
+            db.query(MatrixCommission.matrix_id, func.sum(MatrixCommission.amount))
+            .filter(
+                MatrixCommission.user_id == user_id,
+                MatrixCommission.matrix_id.in_(valid_matrix_ids),
+            )
+            .group_by(MatrixCommission.matrix_id)
+            .all()
+        )
+        earnings_by_matrix = {mid: float(amt or 0.0) for mid, amt in comm_rows}
+    except Exception as e:
+        db.rollback()
+        print(f"Warning: Could not fetch matrix commissions for user {user_id}: {e}")
+
     for level in range(1, 10):
         db_matrix_id = LEVEL_TO_ID.get(level)
         config = MATRIX_CONFIG[level]
         
-        member = db.query(MatrixMember).filter(
-            MatrixMember.user_id == user_id,
-            MatrixMember.matrix_id == db_matrix_id
-        ).first()
-        
+        member = member_by_matrix.get(db_matrix_id)
         if not member:
             continue
             
-        # Count active members in this matrix under this user
-        # 3x3 (2 levels) = direct children (3) + grandchildren (9) = 12 total
-        # We need to count children + grandchildren SEPARATELY for frontend display
-        
-        # 1. Direct children (Level 2)
-        children = db.query(MatrixMember).filter(MatrixMember.upline_id == member.id).all()
-        level2_count = len(children)
-        
-        # 2. Grandchildren (Level 3)
-        level3_count = 0
-        for child in children:
-            grand_children = db.query(MatrixMember).filter(MatrixMember.upline_id == child.id).all()
-            level3_count += len(grand_children)
-        
+        level2_count = children_by_upline.get(member.id, 0)
+        level3_count = grandchildren_by_root.get(member.id, 0)
         active_count = level2_count + level3_count
-            
-        # Earnings (with error handling for missing table)
-        earnings = 0.0
-        try:
-            earnings = db.query(func.sum(MatrixCommission.amount)).filter(
-                MatrixCommission.user_id == user_id,
-                MatrixCommission.matrix_id == db_matrix_id
-            ).scalar() or 0.0
-        except Exception as e:
-            db.rollback()  # Rollback to clear aborted transaction
-            print(f"Warning: Could not fetch matrix commissions for user {user_id}, matrix {db_matrix_id}: {e}")
-            # Continue with 0 earnings
+        earnings = earnings_by_matrix.get(db_matrix_id, 0.0)
         
         stats["matrices"][str(level)] = {
             "level": level,
@@ -162,33 +205,3 @@ def get_forced_matrix_stats(user_id: int, db: Session = Depends(get_db)):
         stats["totals"]["total_earned_usd"] += earnings
 
     return stats
-
-@router.get("/debug-matrix-state-v2")
-def debug_matrix_state_v2(key: str, db: Session = Depends(get_db)):
-    if key != "secure_debug_2025":
-        return {"error": "Invalid key"}
-    
-    try:
-        users = db.query(User).all()
-        user_map = {u.id: u.username for u in users}
-        
-        members = db.query(MatrixMember).all()
-        data = []
-        for m in members:
-            data.append({
-                "id": m.id,
-                "user_id": m.user_id,
-                "created_at": str(m.created_at),
-                "username": user_map.get(m.user_id, "Unknown"),
-                "upline_id": m.upline_id, # MatrixMember uses upline_id, not parent_id
-                "matrix_id": m.matrix_id,
-                "position": m.position
-            })
-            
-        return {
-            "count": len(members),
-            "members": data,
-            "all_users": [{"id": u.id, "username": u.username, "sponsor": u.referred_by_id} for u in users]
-        }
-    except Exception as e:
-        return {"error": str(e), "type": type(e).__name__}

@@ -1,5 +1,7 @@
 from typing import Optional
 import os
+import secrets
+import logging
 from fastapi import Depends, HTTPException, Header
 from jose import jwt, JWTError
 from sqlalchemy.orm import Session
@@ -7,13 +9,23 @@ from sqlalchemy.orm import Session
 from backend.database.connection import get_db
 from backend.database.models.user import User
 
-SECRET_KEY = os.getenv("SECRET_KEY", "tei_prod_jwt_9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b")
+logger = logging.getLogger(__name__)
+
+_env_secret = os.getenv("SECRET_KEY", "").strip()
+if not _env_secret:
+    is_prod = bool(os.getenv("K_SERVICE")) or os.getenv("ENVIRONMENT", "").lower() == "production"
+    if is_prod and os.getenv("TESTING", "").lower() != "true":
+        raise RuntimeError("CRITICAL SECURITY ERROR: SECRET_KEY environment variable must be set in production.")
+    _env_secret = secrets.token_urlsafe(48)
+    logger.warning("SECRET_KEY environment variable not set; using ephemeral key for local/test session.")
+
+SECRET_KEY = _env_secret
 ALGORITHM = os.getenv("ALGORITHM", "HS256")
 
 
 def _decode_token(token: str) -> Optional[dict]:
     try:
-        return jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        return jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM], options={"require_exp": True})
     except JWTError:
         return None
 
@@ -77,7 +89,7 @@ def get_current_user_object(token: str = Depends(oauth2_scheme), db: Session = D
     Moved here from routers/auth.py to avoid circular imports.
     """
     try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM], options={"require_exp": True})
         user_id: int = payload.get("user_id")
         if user_id is None:
             raise HTTPException(status_code=401, detail="Invalid authentication credentials")
@@ -89,3 +101,33 @@ def get_current_user_object(token: str = Depends(oauth2_scheme), db: Session = D
         raise HTTPException(status_code=404, detail="User not found")
     
     return user
+
+
+def require_admin(current_user: User) -> User:
+    """Ensure the authenticated user has admin privileges."""
+    if not getattr(current_user, "is_admin", False):
+        raise HTTPException(status_code=403, detail="Admin privileges required")
+    return current_user
+
+
+def require_superadmin(current_user: User) -> User:
+    """Ensure the authenticated user is a superadmin."""
+    if not getattr(current_user, "is_admin", False) or getattr(current_user, "admin_role", "") != "superadmin":
+        raise HTTPException(status_code=403, detail="Superadmin privileges required")
+    return current_user
+
+
+def require_owner_or_admin(current_user: User, target_user_id: int) -> User:
+    """Ensure the caller owns the target user_id or is an admin."""
+    if current_user.id != target_user_id and not getattr(current_user, "is_admin", False):
+        raise HTTPException(status_code=403, detail="Not authorized")
+    return current_user
+
+
+def verify_country_admin_scope(current_user: User, target_country: Optional[str]) -> None:
+    """Restrict country_admin users to targets within their assigned countries."""
+    if getattr(current_user, "admin_role", "") == "country_admin":
+        admin_countries = {c.strip().lower() for c in (current_user.admin_country or "").split(",") if c.strip()}
+        target_norm = (target_country or "").strip().lower()
+        if not admin_countries or not target_norm or target_norm not in admin_countries:
+            raise HTTPException(status_code=403, detail="No tienes permiso para operar sobre usuarios de otros países")

@@ -1,11 +1,13 @@
+
 from typing import Optional
+from datetime import datetime, timedelta
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from backend.database.connection import get_db
 from backend.mlm.services.closing_service import process_monthly_closing
 from backend.mlm.services.pool_service import distribute_monthly_pools
-from backend.utils.auth import get_current_user_object
+from backend.utils.auth import get_current_user_object, verify_country_admin_scope
 from backend.database.models.user import User
 from backend.database.models.matrix import MatrixMember
 from backend.mlm.services.matrix_service import MatrixService
@@ -323,7 +325,9 @@ def impersonate_user(
     # Generate token with target user's ID
     token = jwt.encode({
         "user_id": target_user.id,
-        "is_admin": target_user.is_admin 
+        "is_admin": target_user.is_admin,
+        "impersonated_by": current_user.id,
+        "exp": datetime.utcnow() + timedelta(minutes=30),
     }, SECRET_KEY, algorithm=ALGORITHM)
     
     print(f"[IMPERSONATE] Token generated successfully", flush=True)
@@ -426,7 +430,7 @@ def approve_payment(
     Manually approve a pending payment.
     Requires user to have completed registration (document_id).
     """
-    tx = db.query(PaymentTransaction).filter(PaymentTransaction.id == payment_id).first()
+    tx = db.query(PaymentTransaction).filter(PaymentTransaction.id == payment_id).with_for_update().first()
     if not tx:
         raise HTTPException(status_code=404, detail="Payment not found")
     
@@ -441,6 +445,8 @@ def approve_payment(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
         
+    verify_country_admin_scope(current_user, user.country)
+
     # Check registration completion
     if not user.document_id:
         raise HTTPException(
@@ -464,13 +470,19 @@ def reject_payment(
     Manually reject/delete a pending payment.
     This also deletes the associated order and restores stock.
     """
-    tx = db.query(PaymentTransaction).filter(PaymentTransaction.id == payment_id).first()
+    tx = db.query(PaymentTransaction).filter(PaymentTransaction.id == payment_id).with_for_update().first()
     if not tx:
         raise HTTPException(status_code=404, detail="Payment not found")
         
     order = db.query(Order).filter(Order.id == tx.order_id).first()
     
     try:
+        if getattr(current_user, "admin_role", "") == "country_admin":
+            if not order or not order.user_id:
+                raise HTTPException(status_code=403, detail="No autorizado para rechazar pagos sin usuario de su país asignado.")
+            order_user = db.query(User).filter(User.id == order.user_id).first()
+            verify_country_admin_scope(current_user, order_user.country if order_user else None)
+
         # If there's an order, restore stock and delete items
         if order:
             from backend.database.models.product import Product
@@ -497,10 +509,13 @@ def reject_payment(
         
     except Exception as e:
         db.rollback()
+        if isinstance(e, HTTPException):
+            raise e
         raise HTTPException(status_code=500, detail=f"Error al eliminar pago: {str(e)}")
 
 # --- User Management ---
 from pydantic import BaseModel
+
 from typing import Optional
 
 class UserUpdateData(BaseModel):
@@ -766,17 +781,20 @@ def reset_user_password(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
     
+    if getattr(user, "is_admin", False) and getattr(current_user, "admin_role", "") != "superadmin":
+        raise HTTPException(status_code=403, detail="Solo un superadmin puede restablecer la contraseña de un administrador.")
+    verify_country_admin_scope(current_user, user.country)
     new_password = data.get("new_password")
-    if not new_password or len(new_password) < 6:
-        raise HTTPException(status_code=400, detail="Password must be at least 6 characters")
+    if not isinstance(new_password, str) or len(new_password) < 6 or len(new_password) > 72:
+        raise HTTPException(status_code=400, detail="Password must be between 6 and 72 characters")
         
     try:
-        from passlib.context import CryptContext
+        from backend.routers.auth import pwd_context
         # Use simple bcrypt context directly to ensure compatibility
-        pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+        # Uses shared pwd_context from auth
         # Truncate password to 72 bytes for bcrypt compatibility (same as registration/login)
         password_to_hash = new_password[:72]
-        hashed_password = pwd_context.hash(password_to_hash)
+        hashed_password = pwd_context.hash(new_password)
         
         user.password = hashed_password
         db.commit()
@@ -800,6 +818,9 @@ def reset_user_transaction_pin(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
     
+    if getattr(user, "is_admin", False) and getattr(current_user, "admin_role", "") != "superadmin":
+        raise HTTPException(status_code=403, detail="Solo un superadmin puede restablecer el PIN de un administrador.")
+    verify_country_admin_scope(current_user, user.country)
     new_pin = data.get("new_pin")
     if not new_pin:
         raise HTTPException(status_code=400, detail="new_pin is required")
@@ -809,8 +830,8 @@ def reset_user_transaction_pin(
         raise HTTPException(status_code=400, detail="Transaction PIN must be exactly 6 digits")
         
     try:
-        from passlib.context import CryptContext
-        pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+        from backend.routers.auth import pwd_context
+        # Uses shared pwd_context from auth
         hashed_pin = pwd_context.hash(new_pin)
         
         user.transaction_pin = hashed_pin
@@ -2086,7 +2107,7 @@ def get_top_products(db: Session = Depends(get_db), current_user: User = Depends
 
 def _get_period_range(period: str):
     """Returns (start_dt, end_dt) for the given period string."""
-    from datetime import datetime, timedelta
+    
     now = datetime.utcnow()
     if period == "this_month":
         start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
@@ -2195,7 +2216,7 @@ def get_reports_dashboard_stats(period: str = "30d", country: str = None, db: Se
 @router.get("/reports/income-vs-commissions")
 def get_income_vs_commissions(period: str = "30d", country: str = None, db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
     """Ventas vs comisiones por mes, adaptado al periodo seleccionado."""
-    from datetime import datetime, timedelta
+    
     from backend.database.models.unilevel import UnilevelCommission
     from backend.database.models.binary import BinaryCommission
     from backend.database.models.sponsorship import SponsorshipCommission
@@ -2285,7 +2306,7 @@ def get_top_products(period: str = "30d", country: str = None, db: Session = Dep
 @router.get("/reports/network-growth")
 def get_network_growth(period: str = "30d", country: str = None, db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
     """Crecimiento de red: nuevos registros y pagos binarios por mes."""
-    from datetime import datetime, timedelta
+    
     from backend.database.models.binary import BinaryCommission
 
     now = datetime.utcnow()

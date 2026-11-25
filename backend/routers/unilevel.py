@@ -1,34 +1,32 @@
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import List, Dict, Any
 from sqlalchemy.orm import Session
-from sqlalchemy import func
+from sqlalchemy import func, text
 from backend.database.connection import get_db
 from backend.mlm.services.unilevel_service import calculate_unilevel_commissions
 from backend.database.models.unilevel import UnilevelMember, UnilevelCommission
 from backend.database.models.user import User
 from backend.database.models.sponsorship import SponsorshipCommission
+from backend.utils.auth import get_current_user, require_superadmin, require_owner_or_admin
 
 router = APIRouter(prefix="/api/unilevel", tags=["Unilevel"])
 
 
 class UnilevelRequest(BaseModel):
     seller_id: int
-    sale_amount: float
-    max_levels: int = 7
+    sale_amount: float = Field(..., gt=0)
+    max_levels: int = Field(7, ge=1, le=7)
 
 
 @router.post("/calculate", response_model=List[dict])
-def generate_commission(payload: UnilevelRequest, db: Session = Depends(get_db)):
-    """Accept JSON body with seller_id and sale_amount and return serialized commissions.
-
-    Example body:
-    {
-      "seller_id": 2,
-      "sale_amount": 100.0,
-      "max_levels": 7
-    }
-    """
+def generate_commission(
+    payload: UnilevelRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Accept JSON body with seller_id and sale_amount and return serialized commissions."""
+    require_superadmin(current_user)
     try:
         commissions = calculate_unilevel_commissions(db, payload.seller_id, payload.sale_amount, payload.max_levels)
     except ValueError as e:
@@ -52,10 +50,15 @@ def generate_commission(payload: UnilevelRequest, db: Session = Depends(get_db))
 
 
 @router.get("/status/{user_id}")
-def get_unilevel_status(user_id: int, db: Session = Depends(get_db)):
+def get_unilevel_status(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """
     Get user's status in the Unilevel network
     """
+    require_owner_or_admin(current_user, user_id)
     member = db.query(UnilevelMember).filter(
         UnilevelMember.user_id == user_id
     ).first()
@@ -107,10 +110,15 @@ def get_unilevel_status(user_id: int, db: Session = Depends(get_db)):
 
 
 @router.get("/stats/{user_id}")
-def get_unilevel_stats(user_id: int, db: Session = Depends(get_db)):
+def get_unilevel_stats(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """
     Get detailed statistics for user's Unilevel network
     """
+    require_owner_or_admin(current_user, user_id)
     member = db.query(UnilevelMember).filter(
         UnilevelMember.user_id == user_id
     ).first()
@@ -162,105 +170,75 @@ def get_unilevel_stats(user_id: int, db: Session = Depends(get_db)):
     ).scalar() or 0
     
     
-    # Get downline count - count actual Unilevel members in the network
-    def count_downline_recursive(sponsor_member_id, max_depth=7, current_depth=1):
-        """Recursively count all downline members"""
-        if current_depth > max_depth:
-            return 0
-        
-        direct_members = db.query(UnilevelMember).filter(
-            UnilevelMember.sponsor_id == sponsor_member_id
-        ).all()
-        
-        count = len(direct_members)
-        for direct_member in direct_members:
-            count += count_downline_recursive(direct_member.id, max_depth, current_depth + 1)
-        
-        return count
-    
-    total_downline = count_downline_recursive(member.id)
-    
-    # Count active downline (users with status='active')
-    def count_active_downline_recursive(sponsor_member_id, max_depth=7, current_depth=1):
-        """Recursively count active downline members"""
-        if current_depth > max_depth:
-            return 0
-        
-        direct_members = db.query(UnilevelMember).filter(
-            UnilevelMember.sponsor_id == sponsor_member_id
-        ).all()
-        
-        count = 0
-        for direct_member in direct_members:
-            user = db.query(User).filter(User.id == direct_member.user_id).first()
-            if user and user.status == 'active':
-                count += 1
-            count += count_active_downline_recursive(direct_member.id, max_depth, current_depth + 1)
-        
-        return count
-    
-    active_downline = count_active_downline_recursive(member.id)
-    
     # Get total volume (sum of all unilevel commissions' sale_amount)
     total_volume = db.query(func.sum(UnilevelCommission.sale_amount)).filter(
         UnilevelCommission.user_id == user_id,
         UnilevelCommission.type == 'unilevel'
     ).scalar() or 0
-    
-    # Helper function to get members at specific level depth
-    def get_members_at_level(sponsor_member_id, target_level, current_level=1):
-        """Get all members at a specific level depth"""
-        if current_level == target_level:
-            # We've reached the target level, return these members
-            return db.query(UnilevelMember).filter(
-                UnilevelMember.sponsor_id == sponsor_member_id
-            ).all()
-        elif current_level < target_level:
-            # Go deeper
-            members = []
-            direct_members = db.query(UnilevelMember).filter(
-                UnilevelMember.sponsor_id == sponsor_member_id
-            ).all()
-            for direct_member in direct_members:
-                members.extend(get_members_at_level(direct_member.id, target_level, current_level + 1))
-            return members
-        else:
-            return []
-    
+
+    # 1. Single recursive query to get total & active members per level (1..7)
+    level_member_rows = db.execute(text("""
+        WITH RECURSIVE downline AS (
+            SELECT id, user_id, 1 as depth
+            FROM unilevel_members
+            WHERE sponsor_id = :member_id
+            
+            UNION ALL
+            
+            SELECT m.id, m.user_id, d.depth + 1
+            FROM unilevel_members m
+            INNER JOIN downline d ON m.sponsor_id = d.id
+            WHERE d.depth < 7
+        )
+        SELECT d.depth,
+               COUNT(d.id) as total_members,
+               COALESCE(SUM(CASE WHEN u.status = 'active' THEN 1 ELSE 0 END), 0) as active_members
+        FROM downline d
+        LEFT JOIN users u ON u.id = d.user_id
+        GROUP BY d.depth
+    """), {"member_id": member.id}).fetchall()
+    members_by_level = {
+        row[0]: (int(row[1] or 0), int(row[2] or 0))
+        for row in level_member_rows
+    }
+    total_downline = sum(v[0] for v in members_by_level.values())
+    active_downline = sum(v[1] for v in members_by_level.values())
+
+    # 2. Single grouped query to get unilevel earnings & volume per level
+    comm_rows = (
+        db.query(
+            UnilevelCommission.level,
+            func.sum(UnilevelCommission.commission_amount),
+            func.sum(UnilevelCommission.sale_amount),
+        )
+        .filter(
+            UnilevelCommission.user_id == user_id,
+            UnilevelCommission.type == 'unilevel',
+        )
+        .group_by(UnilevelCommission.level)
+        .all()
+    )
+    comm_by_level = {
+        lvl: (float(earn or 0.0), float(vol or 0.0))
+        for lvl, earn, vol in comm_rows
+    }
+
+    # 3. Matching bonus for level 1
+    level1_matching = db.query(func.sum(UnilevelCommission.commission_amount)).filter(
+        UnilevelCommission.user_id == user_id,
+        UnilevelCommission.level == 1,
+        UnilevelCommission.type == 'matching'
+    ).scalar() or 0
+
     # Get stats by level
     levels_stats = {}
     for level_num in range(1, 8):
-        # Get actual members at this level by traversing the tree
-        members_at_level = get_members_at_level(member.id, level_num)
-        
-        # Count active members at this level
-        active_at_level = 0
-        for member_obj in members_at_level:
-            user_obj = db.query(User).filter(User.id == member_obj.user_id).first()
-            if user_obj and user_obj.status == 'active':
-                active_at_level += 1
-        
-        # Get commissions at this level
-        level_commissions = db.query(UnilevelCommission).filter(
-            UnilevelCommission.user_id == user_id,
-            UnilevelCommission.level == level_num,
-            UnilevelCommission.type == 'unilevel'
-        ).all()
-        
-        level_earnings = sum([c.commission_amount for c in level_commissions])
-        level_volume = sum([c.sale_amount for c in level_commissions])
-        
-        # Get matching bonus for this level (only level 1 has matching bonus)
-        level_matching = 0
-        if level_num == 1:
-            level_matching = db.query(func.sum(UnilevelCommission.commission_amount)).filter(
-                UnilevelCommission.user_id == user_id,
-                UnilevelCommission.level == level_num,
-                UnilevelCommission.type == 'matching'
-            ).scalar() or 0
-        
+        total_at_level, active_at_level = members_by_level.get(level_num, (0, 0))
+        level_earnings, level_volume = comm_by_level.get(level_num, (0.0, 0.0))
+        level_matching = level1_matching if level_num == 1 else 0
+
         levels_stats[level_num] = {
-            "total_members": len(members_at_level),
+            "total_members": total_at_level,
             "active_members": active_at_level,
             "total_earnings": float(level_earnings),
             "total_volume": float(level_volume),
@@ -281,13 +259,18 @@ def get_unilevel_stats(user_id: int, db: Session = Depends(get_db)):
 
 
 @router.get("/directs/{user_id}")
-def get_directs(user_id: int, db: Session = Depends(get_db)):
+def get_directs(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """
     Get all direct referred users (based on User.referred_by_id).
     Each entry now includes rank progress data so the frontend can
     render Honor Rank and Qualification Rank progress bars without
     making extra API calls.
     """
+    require_owner_or_admin(current_user, user_id)
     from backend.database.models.order import Order
     from backend.database.models.order_item import OrderItem
     from sqlalchemy import func as sqlfunc
@@ -348,6 +331,21 @@ def get_directs(user_id: int, db: Session = Depends(get_db)):
     ).filter(User.id != user_id).all()  # Exclude self-reference just in case
 
     directs_list = []
+    direct_ids = [du.id for du in direct_referrals]
+    matrix_counts_by_user = {}
+    if direct_ids:
+        try:
+            from backend.database.models.matrix import MatrixMember
+            mc_rows = (
+                db.query(MatrixMember.user_id, func.count(MatrixMember.id))
+                .filter(MatrixMember.user_id.in_(direct_ids))
+                .group_by(MatrixMember.user_id)
+                .all()
+            )
+            matrix_counts_by_user = {uid: int(cnt or 0) for uid, cnt in mc_rows}
+        except Exception:
+            pass
+
     for du in direct_referrals:
         # ── Honor Rank: total lifetime earnings ──────────────
         total_earned = float(du.total_earnings or 0.0)
@@ -371,14 +369,7 @@ def get_directs(user_id: int, db: Session = Depends(get_db)):
             ) if span > 0 else 0
 
         # ── Qualification Rank: matrix completions ───────────────────────
-        matrix_count = 0
-        try:
-            from backend.database.models.matrix import MatrixMember
-            matrix_count = db.query(MatrixMember).filter(
-                MatrixMember.user_id == du.id
-            ).count()
-        except Exception:
-            pass
+        matrix_count = matrix_counts_by_user.get(du.id, 0)
 
         current_qual = None
         next_qual = None
@@ -417,26 +408,28 @@ def get_directs(user_id: int, db: Session = Depends(get_db)):
         })
 
 
-    # Count total network (all downlines recursively)
-    # Uses the same dual-lookup logic (referred_by_id OR legacy referred_by text)
-    def count_all_referrals(uid):
-        uid_user = db.query(User).filter(User.id == uid).first()
-        if not uid_user:
-            return 0
-        u_name = (uid_user.username or "").lower().strip()
-        u_ref = (uid_user.referral_code or "").lower().strip()
-        referrals = db.query(User).filter(
-            or_(
-                User.referred_by_id == uid,
-                sqlfunc2.lower(sqlfunc2.trim(User.referred_by)) == u_name,
-                sqlfunc2.lower(sqlfunc2.trim(User.referred_by)) == u_ref,
-            ),
-            User.id != uid
-        ).all()
-        return sum(1 + count_all_referrals(r.id) for r in referrals)
+    # Count total network (all downlines recursively) using a single SQL recursive CTE
+    net_row = db.execute(text("""
+        WITH RECURSIVE referral_tree AS (
+            SELECT id, username, referral_code
+            FROM users
+            WHERE id = :user_id
+            UNION
+            SELECT u.id, u.username, u.referral_code
+            FROM users u
+            INNER JOIN referral_tree rt ON (
+                u.referred_by_id = rt.id
+                OR (u.referred_by IS NOT NULL AND u.referred_by != '' AND (
+                    LOWER(TRIM(u.referred_by)) = LOWER(TRIM(COALESCE(rt.username, '')))
+                    OR (rt.referral_code IS NOT NULL AND rt.referral_code != '' AND LOWER(TRIM(u.referred_by)) = LOWER(TRIM(rt.referral_code)))
+                ))
+            )
+            WHERE u.id != rt.id
+        )
+        SELECT COUNT(*) - 1 FROM referral_tree
+    """), {"user_id": user_id}).fetchone()
 
-
-    total_network = count_all_referrals(user_id)
+    total_network = max(0, int(net_row[0])) if net_row and net_row[0] is not None else 0
 
     return {
         "user_id": user_id,

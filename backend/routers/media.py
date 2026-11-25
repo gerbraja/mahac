@@ -1,4 +1,4 @@
-from fastapi import APIRouter, UploadFile, File, HTTPException, Depends, Response
+from fastapi import APIRouter, UploadFile, File, HTTPException, Depends, Response, Request
 from sqlalchemy.orm import Session
 import logging
 
@@ -77,15 +77,32 @@ async def upload_media_file(
     }
 
 @router.get("/{media_id}")
-def get_media_file(media_id: int, db: Session = Depends(get_db)):
+def get_media_file(media_id: int, request: Request, db: Session = Depends(get_db)):
+    etag = f'"media-{media_id}"'
+    if request.headers.get("if-none-match") == etag:
+        return Response(
+            status_code=304,
+            headers={
+                "ETag": etag,
+                "Cache-Control": "public, max-age=31536000, immutable",
+            },
+        )
+
     media = db.query(MediaFile).filter(MediaFile.id == media_id).first()
     if not media:
         raise HTTPException(status_code=404, detail="Archivo no encontrado.")
 
+    file_bytes = bytes(media.file_bytes)
+    mime_type = media.mime_type
+    # Expunge large binary object from SQLAlchemy identity map and release connection early
+    db.expunge(media)
+    db.close()
+
     return Response(
-        content=media.file_bytes,
-        media_type=media.mime_type,
+        content=file_bytes,
+        media_type=mime_type,
         headers={
+            "ETag": etag,
             "Cache-Control": "public, max-age=31536000, immutable",
             "Content-Security-Policy": "default-src 'none'; sandbox",
             "X-Content-Type-Options": "nosniff"

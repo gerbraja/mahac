@@ -81,6 +81,13 @@ def purchase_upgrade(
     """
     Purchase a package upgrade.
     """
+    if data.payment_method not in ("wallet", "external"):
+        raise HTTPException(status_code=400, detail="Método de pago inválido. Usa 'wallet' o 'external'.")
+
+    current_user = db.query(User).filter(User.id == current_user.id).with_for_update().first()
+    if not current_user:
+        raise HTTPException(status_code=404, detail="User not found")
+
     current_level = current_user.package_level or 1
     if current_user.status == 'active' and current_level == 0:
         current_level = 1
@@ -97,52 +104,83 @@ def purchase_upgrade(
     cost_cop = target_pkg["price_cop"] - current_pkg["price_cop"]
     pv_diff = target_pkg["pv"] - current_pkg["pv"]
     
-    # 1. Handle Payment
-    if data.payment_method == "wallet":
-        # Convert COP cost to ~USD for balance check? 
-        # User balance is likely in USD. 
-        # Exchange rate hardcoded or fetched? 
-        # For simplicity, let's assume balance is usable if we convert.
-        # But wait, user prompt implies paying in COP. 
-        # If user balance is in USD, we need an exchange rate.
-        # Let's use a fixed rate for now or check if balance supports local currency.
-        # The system seems to use USD primarily.
-        
-        EXCHANGE_RATE = 4000 # Example rate, should be improved
-        cost_usd = cost_cop / EXCHANGE_RATE
-        
-        if (current_user.available_balance or 0) < cost_usd:
-             raise HTTPException(status_code=400, detail="Insufficient wallet balance")
-             
-        current_user.available_balance -= cost_usd
-    else:
-        # External payment logic (e.g. upload proof) not fully implemented here
-        # Return instructions or create pending order
-        pass
-
-    # 2. Create Order for Products
-    # We only create a shipping order if the target package has products
-    # and the current one didn't (or we are upgrading to better products)
-    if target_pkg["has_products"]:
+    # 1. Handle External Payment (Create reserved order WITHOUT upgrading or paying commissions yet)
+    if data.payment_method == "external":
+        from backend.database.models.product import Product
         new_order = Order(
             user_id=current_user.id,
-            total_usd=cost_cop / 4000, # Approx
+            total_usd=round(cost_cop / 4500.0, 2),
             total_cop=cost_cop,
             total_pv=pv_diff,
-            status="pendiente_envio", # Pending shipping
+            status="reservado",
+            payment_method="external",
+            shipping_type="delivery" if target_pkg["has_products"] else "activation",
+            shipping_address=current_user.address or "Address pending"
+        )
+        db.add(new_order)
+        db.flush()
+
+        upgrade_prod = db.query(Product).filter(
+            Product.is_upgrade == True,
+            Product.package_level == data.target_level,
+            Product.active == True,
+        ).first()
+        if upgrade_prod:
+            db.add(OrderItem(
+                order_id=new_order.id,
+                product_id=upgrade_prod.id,
+                product_name=f"Upgrade: {current_pkg['name']} -> {target_pkg['name']}",
+                quantity=1,
+                subtotal_usd=round(cost_cop / 4500.0, 2),
+                subtotal_cop=cost_cop,
+                subtotal_pv=pv_diff,
+            ))
+
+        db.commit()
+        return {
+            "message": "Orden de avance creada en estado reservado. Completa el pago para activar tu nuevo nivel.",
+            "order_id": new_order.id,
+            "status": "reservado",
+            "cost_cop": cost_cop,
+        }
+
+    # 2. Handle Wallet Payment
+    EXCHANGE_RATE = 4000
+    cost_usd = cost_cop / EXCHANGE_RATE
+    if (current_user.available_balance or 0) < cost_usd:
+        raise HTTPException(status_code=400, detail="Insufficient wallet balance")
+    current_user.available_balance -= cost_usd
+
+    # 3. Create Order for Products
+    if target_pkg["has_products"]:
+        from backend.database.models.product import Product
+        new_order = Order(
+            user_id=current_user.id,
+            total_usd=cost_cop / 4000,
+            total_cop=cost_cop,
+            total_pv=pv_diff,
+            status="pendiente_envio",
+            payment_method="wallet",
             shipping_address=current_user.address or "Address pending"
         )
         db.add(new_order)
         db.flush()
         
-        # Add item description
-        db.add(OrderItem(
-            order_id=new_order.id,
-            product_name=f"Upgrade: {current_pkg['name']} -> {target_pkg['name']}",
-            quantity=1,
-            unit_price=cost_cop,
-            subtotal=cost_cop
-        ))
+        upgrade_prod = db.query(Product).filter(
+            Product.is_upgrade == True,
+            Product.package_level == data.target_level,
+            Product.active == True,
+        ).first()
+        if upgrade_prod:
+            db.add(OrderItem(
+                order_id=new_order.id,
+                product_id=upgrade_prod.id,
+                product_name=f"Upgrade: {current_pkg['name']} -> {target_pkg['name']}",
+                quantity=1,
+                subtotal_usd=round(cost_cop / 4000.0, 2),
+                subtotal_cop=cost_cop,
+                subtotal_pv=pv_diff,
+            ))
         
     # 3. Use PV difference for commissions
     if pv_diff > 0:

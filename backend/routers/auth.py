@@ -306,7 +306,7 @@ from ..utils.auth import get_current_user_object, oauth2_scheme, SECRET_KEY, ALG
 def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)):
     """Get current user data from JWT token."""
     try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM], options={"require_exp": True})
         role = payload.get("role")
         
         if role == "merchant":
@@ -446,31 +446,16 @@ def update_profile(data: UpdateProfileData, current_user: UserModel = Depends(ge
 @router.post("/login")
 def login(data: LoginData, db: Session = Depends(get_db)):
     try:
-        # Log to stdout for Cloud Run
-        print(f"{'='*60}")
-        print(f"LOGIN ATTEMPT")
-        print(f"{'='*60}")
-        print(f"Username: {data.username}")
-        print(f"Email: {data.email}")
-        print(f"Password length: {len(data.password) if data.password else 0}")
-        
         # Find by username if provided, otherwise by email
         user = None
         if data.username:
             user = db.query(UserModel).filter(UserModel.username == data.username).first()
-            print(f"Searching by username '{data.username}': {'FOUND' if user else 'NOT FOUND'}")
         elif data.email:
             user = db.query(UserModel).filter(UserModel.email == data.email).first()
-            print(f"Searching by email '{data.email}': {'FOUND' if user else 'NOT FOUND'}")
 
         if not user:
-            print("User not found - returning 401")
             raise HTTPException(status_code=401, detail="Invalid credentials")
 
-        print(f"User found: {user.name} (ID: {user.id})")
-        print(f"   is_admin: {user.is_admin}")
-        print(f"   Password hash exists: {bool(user.password)}")
-        
         # Verify password (truncate to 72 bytes for compatibility)
         password_to_verify = data.password[:72] if data.password else ''
         stored_hash = getattr(user, 'password', '')
@@ -478,14 +463,10 @@ def login(data: LoginData, db: Session = Depends(get_db)):
         try:
             # passlib handles checking the hash type automatically (bcrypt or argon2)
             valid = pwd_context.verify(password_to_verify, stored_hash)
-            if valid:
-                print("Password verification SUCCESS")
-            else:
-                print("Password verification FAILED: Invalid password")
+            if not valid:
                 raise HTTPException(status_code=401, detail="Invalid credentials")
-        except Exception as verify_error:
+        except Exception:
             # Any verification error
-            print(f"Password verification ERROR: {type(verify_error).__name__}")
             raise HTTPException(status_code=401, detail="Invalid credentials")
         
         
@@ -497,9 +478,6 @@ def login(data: LoginData, db: Session = Depends(get_db)):
             "admin_country": user.admin_country,
             "exp": datetime.utcnow() + timedelta(days=7)
         }, SECRET_KEY, algorithm=ALGORITHM)
-        
-        print(f"Login successful - Token generated")
-        print(f"{'='*60}")
         
         return {"access_token": token, "token_type": "bearer"}
     except HTTPException:
@@ -534,11 +512,16 @@ def change_password(data: ChangePasswordData, current_user: UserModel = Depends(
     """Change user's access password."""
     
     # Verify current password
-    if not pwd_context.verify(data.current_password, current_user.password):
+    if not pwd_context.verify((data.current_password or "")[:72], current_user.password):
         raise HTTPException(
             status_code=401,
             detail="Contraseña actual incorrecta"
         )
+
+    if not data.new_password or len(data.new_password) < 6:
+        raise HTTPException(status_code=400, detail="La nueva contraseña debe tener al menos 6 caracteres.")
+    if len(data.new_password) > 72:
+        raise HTTPException(status_code=400, detail="La contraseña es demasiado larga. Máximo 72 caracteres.")
     
     # Hash new password
     try:
@@ -684,10 +667,12 @@ def reset_password(data: ResetPasswordData, db: Session = Depends(get_db)):
 
     if not data.new_password or len(data.new_password) < 6:
         raise HTTPException(status_code=400, detail="La nueva contraseña debe tener al menos 6 caracteres.")
+    if len(data.new_password) > 72:
+        raise HTTPException(status_code=400, detail="La contraseña es demasiado larga. Máximo 72 caracteres.")
         
     try:
         # Hash new password
-        user.password = pwd_context.hash(data.new_password[:72])
+        user.password = pwd_context.hash(data.new_password)
         user.reset_token = None
         user.reset_token_expires = None
         db.commit()
@@ -747,22 +732,10 @@ def magic_merchant_login(data: MagicTokenData, db: Session = Depends(get_db)):
 @router.get("/firebase-token")
 def get_firebase_token(current_user: UserModel = Depends(get_current_user_object)):
     """Generate a Firebase Custom Token for the authenticated user to access Realtime Database securely."""
-    import firebase_admin
     from firebase_admin import auth as firebase_auth
-    
-    # Initialize if not already initialized (should be initialized by transport router usually)
-    if not firebase_admin._apps:
-        try:
-            import os
-            from firebase_admin import credentials
-            base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            cert_path = os.path.join(base_dir, 'database', 'firebase-key.json')
-            cred = credentials.Certificate(cert_path)
-            firebase_admin.initialize_app(cred, options={
-                'databaseURL': 'https://tei-transport-493e7-default-rtdb.firebaseio.com'
-            })
-        except Exception as e:
-            print(f"Error initializing Firebase in auth: {e}")
+    from backend.utils.firebase_init import init_firebase_app
+
+    init_firebase_app()
             
     try:
         custom_token = firebase_auth.create_custom_token(str(current_user.id))

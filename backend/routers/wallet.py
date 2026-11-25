@@ -1,9 +1,11 @@
-from fastapi import APIRouter, Depends
+import os
+import hmac
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from datetime import datetime, timedelta
 from backend.database.connection import get_db
-from backend.utils.auth import get_current_user
+from backend.utils.auth import get_current_user, get_current_user_optional, require_superadmin
 from backend.database.models.user import User
 from backend.database.models.frozen_balance import FrozenBalance
 from backend.database.models.qualified_rank import UserQualifiedRank
@@ -101,14 +103,21 @@ def _apply_withholding(db: Session, user: User, gross_amount: float, release_typ
     return net_amount
 
 
-@router.get("/check-duplicates")
-def check_duplicates(key: str, fix: bool = False, db: Session = Depends(get_db)):
-    from fastapi import HTTPException
-    
-    import os
-    expected_debug_key = os.getenv("ADMIN_DEBUG_SECRET_KEY")
-    if not expected_debug_key or key != expected_debug_key:
+def _require_superadmin_debug_key(current_user: User, key: str) -> None:
+    require_superadmin(current_user)
+    expected_debug_key = os.getenv("ADMIN_DEBUG_SECRET_KEY", "")
+    if not expected_debug_key or not key or not hmac.compare_digest(key, expected_debug_key):
         raise HTTPException(status_code=403, detail="Forbidden")
+
+
+@router.get("/check-duplicates")
+def check_duplicates(
+    key: str,
+    fix: bool = False,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_superadmin_debug_key(current_user, key)
     
     # query duplicates
     # Use raw sql or sqlalchemy group by
@@ -567,11 +576,13 @@ def get_wallet_summary(db: Session = Depends(get_db), user: User = Depends(get_c
     }
 
 @router.get("/debug-inspector")
-def debug_wallet_inspector(key: str, username: str = "admin", db: Session = Depends(get_db)):
-    import os
-    expected_debug_key = os.getenv("ADMIN_DEBUG_SECRET_KEY")
-    if not expected_debug_key or key != expected_debug_key:
-        return {"error": "Invalid key"}
+def debug_wallet_inspector(
+    key: str,
+    username: str = "admin",
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_superadmin_debug_key(current_user, key)
     
     user = db.query(User).filter(User.username == username).first()
     if not user:
@@ -629,11 +640,13 @@ def debug_wallet_inspector(key: str, username: str = "admin", db: Session = Depe
     return res
 
 @router.get("/fix-duplicates")
-def fix_duplicates(key: str, username: str, db: Session = Depends(get_db)):
-    import os
-    expected_debug_key = os.getenv("ADMIN_DEBUG_SECRET_KEY")
-    if not expected_debug_key or key != expected_debug_key:
-        return {"error": "Invalid key"}
+def fix_duplicates(
+    key: str,
+    username: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_superadmin_debug_key(current_user, key)
     
     try:
         user = db.query(User).filter(User.username == username).first()
@@ -683,15 +696,16 @@ def fix_duplicates(key: str, username: str, db: Session = Depends(get_db)):
         return {"error": str(e), "trace": traceback.format_exc()}
 
 @router.get("/fix-millionaire-currency")
-def fix_millionaire_currency(key: str, db: Session = Depends(get_db)):
+def fix_millionaire_currency(
+    key: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """
     Migration: Divide 'millionaire_level_bonus' commissions by 4500.
     These were accidentally stored as COP but treated as USD.
     """
-    import os
-    expected_debug_key = os.getenv("ADMIN_DEBUG_SECRET_KEY")
-    if not expected_debug_key or key != expected_debug_key:
-        return {"error": "Invalid key"}
+    _require_superadmin_debug_key(current_user, key)
     
     try:
         # 1. Find all inflated commissions
@@ -734,15 +748,17 @@ def fix_millionaire_currency(key: str, db: Session = Depends(get_db)):
     except Exception as e:
         db.rollback()
 @router.get("/sync-balance")
-def sync_user_balance(key: str, username: str, db: Session = Depends(get_db)):
+def sync_user_balance(
+    key: str,
+    username: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """
     Force recalculate user's available_balance based on the sum of all their commissions.
     Removes 'phantom' balance.
     """
-    import os
-    expected_debug_key = os.getenv("ADMIN_DEBUG_SECRET_KEY")
-    if not expected_debug_key or key != expected_debug_key:
-        return {"error": "Invalid key"}
+    _require_superadmin_debug_key(current_user, key)
     
     user = db.query(User).filter(User.username == username).first()
     if not user:
@@ -826,15 +842,16 @@ def get_withdrawal_status(current_user: User = Depends(get_current_user), db: Se
     }
 
 @router.get("/fix-bank-zero")
-def fix_bank_zero(key: str, db: Session = Depends(get_db)):
+def fix_bank_zero(
+    key: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """
     Emergency Fix: If Released Balance > 0 but Bank Balance is 0,
     restore Bank Balance to match Released Balance.
     """
-    import os
-    expected_debug_key = os.getenv("ADMIN_DEBUG_SECRET_KEY")
-    if not expected_debug_key or key != expected_debug_key:
-        return {"error": "Invalid key"}
+    _require_superadmin_debug_key(current_user, key)
     
     try:
         users = db.query(User).all()
@@ -1491,10 +1508,9 @@ def pay_order(
 def run_fix_currency_cleanup(db: Session = Depends(get_db), current_user=Depends(get_current_user)):
     """
     Temporary endpoint to fix currency commission issues.
-    Admin only.
+    Superadmin only.
     """
-    if not getattr(current_user, "is_admin", False): 
-         raise HTTPException(status_code=403, detail="Admin only")
+    require_superadmin(current_user)
          
     try:
         from backend.fix_currency_commissions import fix_commissions
@@ -1508,10 +1524,9 @@ def run_fix_currency_cleanup(db: Session = Depends(get_db), current_user=Depends
 def run_product_migration(db: Session = Depends(get_db), current_user=Depends(get_current_user)):
     """
     Temporary endpoint to run product table migration.
-    Admin only.
+    Superadmin only.
     """
-    if not getattr(current_user, "is_admin", False): 
-         raise HTTPException(status_code=403, detail="Admin only")
+    require_superadmin(current_user)
          
     try:
         from sqlalchemy import text
@@ -1638,18 +1653,14 @@ def get_withholding_certificate(
 # ==========================================
 
 def _verify_cron_or_admin(
-    request: __import__("fastapi").Request,
-    current_user: Optional[User] = Depends(
-        __import__("backend.utils.auth", fromlist=["get_current_user_optional"]).get_current_user_optional
-    ),
+    request: Request,
+    current_user: Optional[User] = Depends(get_current_user_optional),
 ):
-    import os
-    from fastapi import HTTPException
-    cron_secret = os.getenv("CRON_SECRET")
-    req_secret = request.headers.get("x-cron-secret")
-    is_cloud_scheduler = request.headers.get("x-cloudscheduler") == "true" or "Google-Cloud-Scheduler" in request.headers.get("user-agent", "")
+    cron_secret = os.getenv("CRON_SECRET", "")
+    req_secret = request.headers.get("x-cron-secret", "")
     is_admin = bool(current_user and getattr(current_user, "is_admin", False))
-    if is_admin or is_cloud_scheduler or (cron_secret and req_secret == cron_secret):
+    has_valid_cron_secret = bool(cron_secret and req_secret and hmac.compare_digest(req_secret, cron_secret))
+    if is_admin or has_valid_cron_secret:
         return True
     raise HTTPException(status_code=403, detail="Not authorized to run cron job")
 

@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from sqlalchemy import func, text
 from datetime import datetime
@@ -7,19 +7,26 @@ from backend.database.connection import get_db
 from backend.mlm.services.binary_millionaire_service import register_in_millionaire, distribute_millionaire_commissions
 from backend.database.models.binary_millionaire import BinaryMillionaireMember
 from backend.database.models.binary import BinaryCommission
+from backend.database.models.user import User
+from backend.utils.auth import get_current_user, require_superadmin, require_owner_or_admin
 
 router = APIRouter(prefix="/api/binary-millionaire", tags=["Binary Millionaire"])
 
 class JoinRequest(BaseModel):
     user_id: int
-    amount: float # Cost of entry/package
+    amount: float = Field(..., gt=0) # Cost of entry/package
 
 @router.post("/join")
-def join_millionaire(payload: JoinRequest, db: Session = Depends(get_db)):
-    """Join the Millionaire Binary Plan.
+def join_millionaire(
+    payload: JoinRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Join the Millionaire Binary Plan (Superadmin only).
     1. Places user in the Global 2x2 tree.
     2. Distributes commissions to upline (Levels 1-27).
     """
+    require_superadmin(current_user)
     try:
         member = register_in_millionaire(db, payload.user_id)
         distribute_millionaire_commissions(db, member, payload.amount)
@@ -31,8 +38,13 @@ def join_millionaire(payload: JoinRequest, db: Session = Depends(get_db)):
         raise HTTPException(status_code=400, detail=str(e))
 
 @router.get("/tree/{user_id}")
-def get_millionaire_tree(user_id: int, db: Session = Depends(get_db)):
+def get_millionaire_tree(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """Get the immediate 2x2 structure for a user."""
+    require_owner_or_admin(current_user, user_id)
     root = db.query(BinaryMillionaireMember).filter(BinaryMillionaireMember.user_id == user_id).first()
     if not root:
         return {"error": "User not found in Millionaire Plan"}
@@ -49,8 +61,13 @@ def get_millionaire_tree(user_id: int, db: Session = Depends(get_db)):
     return build_tree(root)
 
 @router.get("/status/{user_id}")
-def get_millionaire_status(user_id: int, db: Session = Depends(get_db)):
+def get_millionaire_status(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """Get user status in Binary Millionaire plan."""
+    require_owner_or_admin(current_user, user_id)
     member = db.query(BinaryMillionaireMember).filter(
         BinaryMillionaireMember.user_id == user_id
     ).first()
@@ -76,8 +93,13 @@ def get_millionaire_status(user_id: int, db: Session = Depends(get_db)):
     }
 
 @router.get("/stats/{user_id}")
-def get_millionaire_stats(user_id: int, db: Session = Depends(get_db)):
+def get_millionaire_stats(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """Get detailed statistics for user's Binary Millionaire network."""
+    require_owner_or_admin(current_user, user_id)
     member = db.query(BinaryMillionaireMember).filter(
         BinaryMillionaireMember.user_id == user_id
     ).first()
@@ -101,27 +123,49 @@ def get_millionaire_stats(user_id: int, db: Session = Depends(get_db)):
         else:
             cycle_start = datetime(now.year, now.month - 1, 18)
     
+    # 1. Single recursive query to count members at all levels up to 27
+    level_rows = db.execute(text("""
+        WITH RECURSIVE downline AS (
+            SELECT id, user_id, upline_id, 0 as depth
+            FROM binary_millionaire_members
+            WHERE user_id = :user_id
+            
+            UNION ALL
+            
+            SELECT m.id, m.user_id, m.upline_id, d.depth + 1
+            FROM binary_millionaire_members m
+            INNER JOIN downline d ON m.upline_id = d.id
+            WHERE d.depth < 27
+        )
+        SELECT depth, COUNT(*) as count
+        FROM downline
+        WHERE depth >= 1
+        GROUP BY depth
+    """), {"user_id": user_id}).fetchall()
+    counts_by_level = {row[0]: int(row[1]) for row in level_rows}
+
+    # 2. Single grouped query for earnings and PV per level in the current cycle
+    comm_rows = (
+        db.query(
+            BinaryCommission.level,
+            func.sum(BinaryCommission.commission_amount),
+            func.sum(BinaryCommission.sale_amount),
+        )
+        .filter(
+            BinaryCommission.user_id == user_id,
+            BinaryCommission.type == "millionaire_level_bonus",
+            BinaryCommission.created_at >= cycle_start,
+        )
+        .group_by(BinaryCommission.level)
+        .all()
+    )
+    comm_by_level = {
+        lvl: (float(earned or 0.0), float(pv or 0.0))
+        for lvl, earned, pv in comm_rows
+    }
+
     for level in odd_levels:
-        # Count members at this level
-        level_members = db.execute(text("""
-            WITH RECURSIVE downline AS (
-                SELECT id, user_id, upline_id, 0 as depth
-                FROM binary_millionaire_members
-                WHERE user_id = :user_id
-                
-                UNION ALL
-                
-                SELECT m.id, m.user_id, m.upline_id, d.depth + 1
-                FROM binary_millionaire_members m
-                INNER JOIN downline d ON m.upline_id = d.id
-                WHERE d.depth < :target_level
-            )
-            SELECT COUNT(*) as count
-            FROM downline
-            WHERE depth = :target_level
-        """), {"user_id": user_id, "target_level": level}).fetchone()
-        
-        count = level_members[0] if level_members else 0
+        count = counts_by_level.get(level, 0)
         
         # Get commission percentage
         if level <= 9:
@@ -133,21 +177,7 @@ def get_millionaire_stats(user_id: int, db: Session = Depends(get_db)):
         else:  # 25, 27
             percent = 0.5
         
-        # Get earnings from this level (CURRENT CYCLE)
-        earned = db.query(func.sum(BinaryCommission.commission_amount)).filter(
-            BinaryCommission.user_id == user_id,
-            BinaryCommission.level == level,
-            BinaryCommission.type == "millionaire_level_bonus",
-            BinaryCommission.created_at >= cycle_start
-        ).scalar() or 0.0
-        
-        # Total PV at this level (CURRENT CYCLE)
-        total_pv = db.query(func.sum(BinaryCommission.sale_amount)).filter(
-            BinaryCommission.user_id == user_id,
-            BinaryCommission.level == level,
-            BinaryCommission.type == "millionaire_level_bonus",
-            BinaryCommission.created_at >= cycle_start
-        ).scalar() or 0.0
+        earned, total_pv = comm_by_level.get(level, (0.0, 0.0))
         
         level_stats.append({
             "level": level,

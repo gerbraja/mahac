@@ -9,6 +9,7 @@ from pydantic import BaseModel
 
 from backend.database.connection import get_db
 from backend.database.models.allied_commerce import AlliedCommerce
+from backend.utils.auth import get_current_user, require_admin
 
 router = APIRouter(
     prefix="/allied-commerce",
@@ -51,7 +52,7 @@ def get_coordinates_from_address(address: str, city: Optional[str] = None, count
     clean_country = (country or "Colombia").strip()
     
     # 1. Google Maps Geocoding
-    google_key = os.getenv("GOOGLE_MAPS_API_KEY", "AIzaSyCnJUXHAWCpMu9asRym0Zr1QkWIpfBWeio")
+    google_key = os.getenv("GOOGLE_MAPS_API_KEY", "").strip()
     if google_key:
         try:
             full_query = f"{clean_addr}, {clean_city}, {clean_country}".strip(", ")
@@ -117,6 +118,10 @@ def sync_merchants_to_allied_commerces(db: Session):
         Merchant.address.isnot(None)
     ).all()
     
+    all_existing = db.query(AlliedCommerce).all()
+    by_merchant_id = {ac.merchant_id: ac for ac in all_existing if ac.merchant_id is not None}
+    by_name_addr = {(ac.name, ac.address): ac for ac in all_existing}
+    
     synced_count = 0
     results = []
     
@@ -124,10 +129,7 @@ def sync_merchants_to_allied_commerces(db: Session):
         if not m.address or len(m.address.strip()) < 3:
             continue
             
-        existing = db.query(AlliedCommerce).filter(
-            (AlliedCommerce.merchant_id == m.id) | 
-            ((AlliedCommerce.name == m.name) & (AlliedCommerce.address == m.address))
-        ).first()
+        existing = by_merchant_id.get(m.id) or by_name_addr.get((m.name, m.address))
         
         lat = None
         lng = None
@@ -182,7 +184,7 @@ def sync_merchants_to_allied_commerces(db: Session):
 def get_nearby_commerces(
     lat: float = Query(...), 
     lng: float = Query(...), 
-    radius_km: float = Query(35.0),
+    radius_km: float = Query(35.0, gt=0, le=500),
     query: Optional[str] = Query(None),
     category: Optional[str] = Query(None),
     db: Session = Depends(get_db)
@@ -223,17 +225,19 @@ def get_nearby_commerces(
     return nearby
 
 @router.post("/sync-merchants")
-def trigger_sync_merchants(db: Session = Depends(get_db)):
+def trigger_sync_merchants(db: Session = Depends(get_db), current_user=Depends(get_current_user)):
     """
-    Triggers automatic synchronization of active merchants to allied_commerces with geocoding.
+    Triggers automatic synchronization of active merchants to allied_commerces with geocoding (Admin only).
     """
+    require_admin(current_user)
     return sync_merchants_to_allied_commerces(db)
 
 @router.post("/", response_model=AlliedCommerceResponse)
-def create_commerce(commerce: AlliedCommerceCreate, db: Session = Depends(get_db)):
+def create_commerce(commerce: AlliedCommerceCreate, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
     """
-    Create a new allied commerce manually. Automatically fetches coordinates using Geocoding.
+    Create a new allied commerce manually (Admin only). Automatically fetches coordinates using Geocoding.
     """
+    require_admin(current_user)
     lat, lng = get_coordinates_from_address(commerce.address, commerce.city, commerce.country)
     
     new_commerce = AlliedCommerce(

@@ -1,8 +1,9 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from backend.database.connection import get_db
+from backend.database.models.user import User
 from backend.mlm.services.pool_service import distribute_monthly_pools, MASTER_POOL_NAME
-# from backend.auth.auth import get_current_active_superuser # Assuming auth exists
+from backend.utils.auth import get_current_user, require_admin, require_superadmin
 
 router = APIRouter(
     prefix="/admin/pools",
@@ -11,12 +12,14 @@ router = APIRouter(
 )
 
 @router.post("/distribute-monthly")
-def trigger_monthly_distribution(db: Session = Depends(get_db)):
+def trigger_monthly_distribution(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """
-    Manually trigger the monthly distribution of Global Pools.
-    This should be called once a month (e.g. 1st of month).
+    Manually trigger the monthly distribution of Global Pools (Superadmin only).
     """
-    # Check permissions (TODO: Add superuser check)
+    require_superadmin(current_user)
     
     try:
         distribute_monthly_pools(db)
@@ -25,7 +28,11 @@ def trigger_monthly_distribution(db: Session = Depends(get_db)):
         raise HTTPException(status_code=500, detail=str(e))
 
 @router.get("/status")
-def get_pool_status(db: Session = Depends(get_db)):
+def get_pool_status(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    require_admin(current_user)
     from backend.database.models.global_pool import GlobalPool
     pool = db.query(GlobalPool).filter_by(name=MASTER_POOL_NAME).first()
     if not pool:

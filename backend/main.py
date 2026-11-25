@@ -17,119 +17,6 @@ from backend.database.models.global_pool import GlobalPool, GlobalPoolDistributi
 from backend.database.models.media_file import MediaFile
 from backend.database.models.monthly_fiscal_closing import MonthlyFiscalClosing
 
-# CREATE TABLES AUTOMATICALLY - DISABLED FOR DEBUG
-# ========================================================
-if os.getenv("TESTING") != "true":
-    print("[MAIN] Running Base.metadata.create_all(bind=engine)", flush=True)
-    Base.metadata.create_all(bind=engine)
-    print("[MAIN] after Base.metadata.create_all() SKIP", flush=True)
-
-    # Ensure transport columns exist in Postgres
-    try:
-        with engine.begin() as conn:
-            for stmt in [
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS rating_avg FLOAT DEFAULT 5.0",
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS rating_count INTEGER DEFAULT 0",
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS pin_failed_attempts INTEGER DEFAULT 0",
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS pin_locked_until TIMESTAMP NULL",
-                "ALTER TABLE trips ADD COLUMN IF NOT EXISTS driver_rating INTEGER",
-                "ALTER TABLE trips ADD COLUMN IF NOT EXISTS passenger_rating INTEGER",
-                "ALTER TABLE trips ADD COLUMN IF NOT EXISTS driver_rating_comment VARCHAR(255)",
-                "ALTER TABLE trips ADD COLUMN IF NOT EXISTS passenger_rating_comment VARCHAR(255)",
-                "ALTER TABLE trips ADD COLUMN IF NOT EXISTS payment_method VARCHAR(50) DEFAULT 'cash'",
-                "ALTER TABLE trips ADD COLUMN IF NOT EXISTS driver_earnings FLOAT",
-                "ALTER TABLE physical_transactions ALTER COLUMN merchant_id DROP NOT NULL",
-                """CREATE TABLE IF NOT EXISTS driver_credits (
-                    id SERIAL PRIMARY KEY,
-                    driver_id INTEGER NOT NULL REFERENCES users(id),
-                    credit_type VARCHAR(50) DEFAULT 'activation',
-                    principal_cop FLOAT NOT NULL,
-                    principal_usd FLOAT NOT NULL,
-                    interest_rate_daily FLOAT DEFAULT 0.0009,
-                    free_days INTEGER DEFAULT 3,
-                    status VARCHAR(50) DEFAULT 'active',
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    paid_at TIMESTAMP,
-                    days_elapsed INTEGER DEFAULT 0,
-                    interest_cop FLOAT DEFAULT 0.0,
-                    total_paid_cop FLOAT DEFAULT 0.0,
-                    paid_via VARCHAR(50)
-                )""",
-                "CREATE INDEX IF NOT EXISTS ix_driver_credits_driver_id ON driver_credits(driver_id)",
-                """CREATE TABLE IF NOT EXISTS merchant_credits (
-                    id SERIAL PRIMARY KEY,
-                    merchant_id INTEGER NOT NULL REFERENCES merchants(id),
-                    user_id INTEGER REFERENCES users(id),
-                    credit_type VARCHAR(50) DEFAULT 'activation',
-                    principal_cop FLOAT NOT NULL,
-                    principal_usd FLOAT NOT NULL,
-                    admin_fee_cop FLOAT DEFAULT 450.0,
-                    overdue_fee_cop FLOAT DEFAULT 0.0,
-                    free_days INTEGER DEFAULT 3,
-                    status VARCHAR(50) DEFAULT 'active',
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    paid_at TIMESTAMP,
-                    days_elapsed INTEGER DEFAULT 0,
-                    interest_cop FLOAT DEFAULT 0.0,
-                    total_paid_cop FLOAT DEFAULT 0.0,
-                    paid_via VARCHAR(50)
-                )""",
-                "CREATE INDEX IF NOT EXISTS ix_merchant_credits_merchant_id ON merchant_credits(merchant_id)",
-                "CREATE INDEX IF NOT EXISTS ix_merchant_credits_user_id ON merchant_credits(user_id)",
-                "ALTER TABLE products ADD COLUMN IF NOT EXISTS supplier_has_iva BOOLEAN DEFAULT FALSE",
-                "ALTER TABLE products ADD COLUMN IF NOT EXISTS supplier_iva_rate FLOAT DEFAULT 0.0",
-                "ALTER TABLE products ADD COLUMN IF NOT EXISTS supplier_withholding_rate FLOAT DEFAULT 0.0",
-                "ALTER TABLE products ADD COLUMN IF NOT EXISTS compensation_budget_cop FLOAT DEFAULT 0.0",
-                "ALTER TABLE products ADD COLUMN IF NOT EXISTS matrix_reserve_cop FLOAT DEFAULT 0.0",
-                "ALTER TABLE products ADD COLUMN IF NOT EXISTS travel_pool_cop FLOAT DEFAULT 0.0",
-                "ALTER TABLE products ADD COLUMN IF NOT EXISTS company_profit_cop FLOAT DEFAULT 0.0",
-                "ALTER TABLE products ADD COLUMN IF NOT EXISTS shipping_cost_cop FLOAT DEFAULT 0.0"
-            ]:
-                try:
-                    conn.execute(text(stmt))
-                except Exception:
-                    pass
-        print("✅ Transport columns, driver_credits & merchant_credits ensured on startup", flush=True)
-
-        # Asegurar que todos los comercios tengan su magic_token criptográficamente seguro generado
-        try:
-            import uuid
-            with engine.begin() as conn:
-                rows = conn.execute(text("SELECT id FROM merchants WHERE magic_token IS NULL OR magic_token = '' OR magic_token = 'null'")).fetchall()
-                for row in rows:
-                    conn.execute(
-                        text("UPDATE merchants SET magic_token = :tok WHERE id = :mid"),
-                        {"tok": str(uuid.uuid4()), "mid": row[0]}
-                    )
-            print("✅ Ensured cryptographic magic_token for all merchants", flush=True)
-        except Exception as _m_err:
-            print(f"⚠️ Could not batch update magic_tokens: {_m_err}", flush=True)
-
-        # Limpieza definitiva de pruebas: retenciones de Octubre y pedidos #2 al #11
-        try:
-            with engine.begin() as conn:
-                conn.execute(text("DELETE FROM product_reviews WHERE order_item_id IN (SELECT id FROM order_items WHERE order_id <= 11)"))
-                conn.execute(text("DELETE FROM withholding_records WHERE created_at < '2026-11-01 00:00:00'"))
-                conn.execute(text("DELETE FROM order_items WHERE order_id <= 11"))
-                conn.execute(text("DELETE FROM payment_transactions WHERE order_id <= 11"))
-                conn.execute(text("DELETE FROM orders WHERE id <= 11"))
-            print("✅ Limpieza de pruebas ejecutada: pedidos #2 al #11 y retenciones eliminados", flush=True)
-        except Exception as _clean_err:
-            print(f"⚠️ Error en limpieza de pedidos de prueba: {_clean_err}", flush=True)
-    except Exception as _ex:
-        print(f"⚠️ Transport schema startup warning: {_ex}", flush=True)
-
-# Ensure Postgres sequence for membership numbers exists (safe to run on startup)
-try:
-    print("[MAIN] SKIPPING membership_number_seq check", flush=True)
-    # if getattr(engine, 'dialect', None) and engine.dialect.name == 'postgresql':
-    #     with engine.begin() as conn:
-    #         conn.execute(text("CREATE SEQUENCE IF NOT EXISTS membership_number_seq START 1"))
-    #     print("✅ membership_number_seq ensured (Postgres)", flush=True)
-except Exception as _err:
-    # Non-fatal: continue startup; sequence creation may be handled by migrations in production
-    print(f"⚠️ Could not ensure membership_number_seq: {_err}", flush=True)
-
 # ========================================================
 # INITIALIZE FASTAPI APPLICATION (BLINDAJE ANTI-INGENIERÍA INVERSA / REA)
 # ========================================================
@@ -143,7 +30,6 @@ app = FastAPI(
     redoc_url="/redoc" if ENABLE_API_DOCS else None,
     openapi_url="/openapi.json" if ENABLE_API_DOCS else None,
 )
-
 
 
 async def auto_sync_trm_task():
@@ -197,6 +83,18 @@ async def auto_sync_trm_task():
     finally:
         db.close()
 
+
+def _run_sync_allied_commerces():
+    from backend.database.connection import SessionLocal
+    from backend.routers.allied_commerce import sync_merchants_to_allied_commerces
+
+    db = SessionLocal()
+    try:
+        return sync_merchants_to_allied_commerces(db)
+    finally:
+        db.close()
+
+
 async def auto_sync_allied_commerces_task():
     """
     Background worker that runs every 6 hours to find newly registered
@@ -207,25 +105,27 @@ async def auto_sync_allied_commerces_task():
     # Wait 10 seconds after server startup
     await asyncio.sleep(10)
     
-    from backend.database.connection import SessionLocal
-    from backend.routers.allied_commerce import sync_merchants_to_allied_commerces
-    
     while True:
         try:
             print("[MAP-AUTO-SYNC] Ejecutando sincronización de Comercios Aliados para el Mapa...", flush=True)
-            db = SessionLocal()
-            try:
-                res = sync_merchants_to_allied_commerces(db)
-                print(f"[MAP-AUTO-SYNC] Sincronización exitosa: {res.get('synced', 0)} comercios procesados.", flush=True)
-            except Exception as e:
-                print(f"[MAP-AUTO-SYNC] Error durante la sincronización: {e}", flush=True)
-            finally:
-                db.close()
+            res = await asyncio.to_thread(_run_sync_allied_commerces)
+            print(f"[MAP-AUTO-SYNC] Sincronización exitosa: {res.get('synced', 0)} comercios procesados.", flush=True)
         except Exception as e:
-            print(f"[MAP-AUTO-SYNC] Error en bucle de fondo: {e}", flush=True)
+            print(f"[MAP-AUTO-SYNC] Error durante la sincronización: {e}", flush=True)
             
         # Esperar 6 horas (6 * 3600 segundos) antes de la siguiente verificación
         await asyncio.sleep(6 * 3600)
+
+
+def _run_monthly_fiscal_closing(year: int, month: int):
+    from backend.database.connection import SessionLocal
+    from backend.services.fiscal_closing_service import execute_monthly_fiscal_closing
+
+    db = SessionLocal()
+    try:
+        return execute_monthly_fiscal_closing(db, year, month, emit_siigo=True)
+    finally:
+        db.close()
 
 
 async def auto_monthly_fiscal_closing_task():
@@ -237,8 +137,6 @@ async def auto_monthly_fiscal_closing_task():
     import asyncio
     import calendar
     from datetime import datetime, timedelta
-    from backend.database.connection import SessionLocal
-    from backend.services.fiscal_closing_service import execute_monthly_fiscal_closing
 
     await asyncio.sleep(15)
     while True:
@@ -248,14 +146,11 @@ async def auto_monthly_fiscal_closing_task():
             last_day_of_month = calendar.monthrange(now_co.year, now_co.month)[1]
             if now_co.day == last_day_of_month and now_co.hour >= 23:
                 print(f"[FISCAL-CLOSING-CRON] Ejecutando Cierre Fiscal Mensual automático {now_co.year}-{now_co.month:02d} (23:00h CO)...", flush=True)
-                db = SessionLocal()
                 try:
-                    res = execute_monthly_fiscal_closing(db, now_co.year, now_co.month, emit_siigo=True)
+                    res = await asyncio.to_thread(_run_monthly_fiscal_closing, now_co.year, now_co.month)
                     print(f"[FISCAL-CLOSING-CRON] Completado: {res.get('message')}", flush=True)
                 except Exception as inner_e:
                     print(f"[FISCAL-CLOSING-CRON] Error: {inner_e}", flush=True)
-                finally:
-                    db.close()
         except Exception as e:
             print(f"[FISCAL-CLOSING-CRON] Error en ciclo: {e}", flush=True)
 
@@ -265,28 +160,38 @@ async def auto_monthly_fiscal_closing_task():
 
 @app.on_event("startup")
 def _log_startup():
-    print("[MAIN] FastAPI startup event fired - SAFE MODE")
-    
-    # DB PATCH
-    try:
-        from backend.database.connection import SessionLocal
-        from sqlalchemy import text
-        db = SessionLocal()
-        db.execute(text("ALTER TABLE merchants ADD COLUMN IF NOT EXISTS rating_avg FLOAT DEFAULT 0.0;"))
-        db.execute(text("ALTER TABLE merchants ADD COLUMN IF NOT EXISTS rating_count INTEGER DEFAULT 0;"))
-        db.execute(text("ALTER TABLE merchants ADD COLUMN IF NOT EXISTS customer_service_phone VARCHAR(50);"))
-        
-        # New order fields
-        db.execute(text("ALTER TABLE merchant_orders ADD COLUMN IF NOT EXISTS payment_mode VARCHAR(50) DEFAULT 'escrow';"))
-        db.execute(text("ALTER TABLE merchant_orders ADD COLUMN IF NOT EXISTS guarantee_amount_cop FLOAT DEFAULT 0.0;"))
-        db.execute(text("ALTER TABLE merchant_orders ADD COLUMN IF NOT EXISTS pending_cash_amount_cop FLOAT DEFAULT 0.0;"))
-        db.execute(text("ALTER TABLE merchant_orders ADD COLUMN IF NOT EXISTS rating_reason VARCHAR(1000);"))
-        db.execute(text("ALTER TABLE merchant_orders ADD COLUMN IF NOT EXISTS release_at TIMESTAMP;"))
-        db.execute(text("ALTER TABLE allied_commerces ADD COLUMN IF NOT EXISTS merchant_id INTEGER;"))
-        
-        # Driver Credits / Cupo de Liquidez Operativa
-        db.execute(text("""
-            CREATE TABLE IF NOT EXISTS driver_credits (
+    print("[MAIN] FastAPI startup event fired - SAFE MODE", flush=True)
+
+    if os.getenv("TESTING") != "true":
+        try:
+            print("[MAIN] Running Base.metadata.create_all(bind=engine)", flush=True)
+            Base.metadata.create_all(bind=engine)
+        except Exception as _create_err:
+            print(f"[MAIN] Warning during Base.metadata.create_all: {_create_err}", flush=True)
+
+        # Consolidated schema migrations (executed once on startup instead of twice)
+        schema_statements = [
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS rating_avg FLOAT DEFAULT 5.0",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS rating_count INTEGER DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS pin_failed_attempts INTEGER DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS pin_locked_until TIMESTAMP NULL",
+            "ALTER TABLE trips ADD COLUMN IF NOT EXISTS driver_rating INTEGER",
+            "ALTER TABLE trips ADD COLUMN IF NOT EXISTS passenger_rating INTEGER",
+            "ALTER TABLE trips ADD COLUMN IF NOT EXISTS driver_rating_comment VARCHAR(255)",
+            "ALTER TABLE trips ADD COLUMN IF NOT EXISTS passenger_rating_comment VARCHAR(255)",
+            "ALTER TABLE trips ADD COLUMN IF NOT EXISTS payment_method VARCHAR(50) DEFAULT 'cash'",
+            "ALTER TABLE trips ADD COLUMN IF NOT EXISTS driver_earnings FLOAT",
+            "ALTER TABLE physical_transactions ALTER COLUMN merchant_id DROP NOT NULL",
+            "ALTER TABLE merchants ADD COLUMN IF NOT EXISTS rating_avg FLOAT DEFAULT 0.0",
+            "ALTER TABLE merchants ADD COLUMN IF NOT EXISTS rating_count INTEGER DEFAULT 0",
+            "ALTER TABLE merchants ADD COLUMN IF NOT EXISTS customer_service_phone VARCHAR(50)",
+            "ALTER TABLE merchant_orders ADD COLUMN IF NOT EXISTS payment_mode VARCHAR(50) DEFAULT 'escrow'",
+            "ALTER TABLE merchant_orders ADD COLUMN IF NOT EXISTS guarantee_amount_cop FLOAT DEFAULT 0.0",
+            "ALTER TABLE merchant_orders ADD COLUMN IF NOT EXISTS pending_cash_amount_cop FLOAT DEFAULT 0.0",
+            "ALTER TABLE merchant_orders ADD COLUMN IF NOT EXISTS rating_reason VARCHAR(1000)",
+            "ALTER TABLE merchant_orders ADD COLUMN IF NOT EXISTS release_at TIMESTAMP",
+            "ALTER TABLE allied_commerces ADD COLUMN IF NOT EXISTS merchant_id INTEGER",
+            """CREATE TABLE IF NOT EXISTS driver_credits (
                 id SERIAL PRIMARY KEY,
                 driver_id INTEGER NOT NULL REFERENCES users(id),
                 credit_type VARCHAR(50) DEFAULT 'activation',
@@ -303,45 +208,69 @@ def _log_startup():
                 interest_cop FLOAT DEFAULT 0.0,
                 total_paid_cop FLOAT DEFAULT 0.0,
                 paid_via VARCHAR(50)
-            );
-        """))
-        db.execute(text("ALTER TABLE driver_credits ADD COLUMN IF NOT EXISTS admin_fee_cop FLOAT DEFAULT 450.0;"))
-        db.execute(text("ALTER TABLE driver_credits ADD COLUMN IF NOT EXISTS overdue_fee_cop FLOAT DEFAULT 0.0;"))
-        db.execute(text("ALTER TABLE driver_credits ADD COLUMN IF NOT EXISTS used_commission_cop FLOAT DEFAULT 0.0;"))
-        db.execute(text("ALTER TABLE driver_credits ADD COLUMN IF NOT EXISTS deadline_started_at TIMESTAMP NULL;"))
-        db.execute(text("ALTER TABLE merchant_credits ADD COLUMN IF NOT EXISTS admin_fee_cop FLOAT DEFAULT 450.0;"))
-        db.execute(text("ALTER TABLE merchant_credits ADD COLUMN IF NOT EXISTS overdue_fee_cop FLOAT DEFAULT 0.0;"))
-        db.execute(text("ALTER TABLE merchant_credits ADD COLUMN IF NOT EXISTS used_commission_cop FLOAT DEFAULT 0.0;"))
-        db.execute(text("ALTER TABLE merchant_credits ADD COLUMN IF NOT EXISTS deadline_started_at TIMESTAMP NULL;"))
-        db.execute(text("ALTER TABLE products ADD COLUMN IF NOT EXISTS supplier_has_iva BOOLEAN DEFAULT FALSE;"))
-        db.execute(text("ALTER TABLE products ADD COLUMN IF NOT EXISTS supplier_iva_rate FLOAT DEFAULT 0.0;"))
-        db.execute(text("ALTER TABLE products ADD COLUMN IF NOT EXISTS supplier_withholding_rate FLOAT DEFAULT 0.0;"))
-        db.execute(text("ALTER TABLE products ADD COLUMN IF NOT EXISTS compensation_budget_cop FLOAT DEFAULT 0.0;"))
-        db.execute(text("ALTER TABLE products ADD COLUMN IF NOT EXISTS matrix_reserve_cop FLOAT DEFAULT 0.0;"))
-        db.execute(text("ALTER TABLE products ADD COLUMN IF NOT EXISTS travel_pool_cop FLOAT DEFAULT 0.0;"))
-        db.execute(text("ALTER TABLE products ADD COLUMN IF NOT EXISTS company_profit_cop FLOAT DEFAULT 0.0;"))
-        db.execute(text("ALTER TABLE products ADD COLUMN IF NOT EXISTS shipping_cost_cop FLOAT DEFAULT 0.0;"))
-        # Limpieza de registros de retenciones de prueba de Octubre 2026 (Opción A)
-        # Mantiene intactos al 100% los saldos de monedero y banco de los usuarios
+            )""",
+            "CREATE INDEX IF NOT EXISTS ix_driver_credits_driver_id ON driver_credits(driver_id)",
+            "ALTER TABLE driver_credits ADD COLUMN IF NOT EXISTS admin_fee_cop FLOAT DEFAULT 450.0",
+            "ALTER TABLE driver_credits ADD COLUMN IF NOT EXISTS overdue_fee_cop FLOAT DEFAULT 0.0",
+            "ALTER TABLE driver_credits ADD COLUMN IF NOT EXISTS used_commission_cop FLOAT DEFAULT 0.0",
+            "ALTER TABLE driver_credits ADD COLUMN IF NOT EXISTS deadline_started_at TIMESTAMP NULL",
+            """CREATE TABLE IF NOT EXISTS merchant_credits (
+                id SERIAL PRIMARY KEY,
+                merchant_id INTEGER NOT NULL REFERENCES merchants(id),
+                user_id INTEGER REFERENCES users(id),
+                credit_type VARCHAR(50) DEFAULT 'activation',
+                principal_cop FLOAT NOT NULL,
+                principal_usd FLOAT NOT NULL,
+                admin_fee_cop FLOAT DEFAULT 450.0,
+                overdue_fee_cop FLOAT DEFAULT 0.0,
+                free_days INTEGER DEFAULT 3,
+                status VARCHAR(50) DEFAULT 'active',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                paid_at TIMESTAMP,
+                days_elapsed INTEGER DEFAULT 0,
+                interest_cop FLOAT DEFAULT 0.0,
+                total_paid_cop FLOAT DEFAULT 0.0,
+                paid_via VARCHAR(50)
+            )""",
+            "CREATE INDEX IF NOT EXISTS ix_merchant_credits_merchant_id ON merchant_credits(merchant_id)",
+            "CREATE INDEX IF NOT EXISTS ix_merchant_credits_user_id ON merchant_credits(user_id)",
+            "ALTER TABLE merchant_credits ADD COLUMN IF NOT EXISTS admin_fee_cop FLOAT DEFAULT 450.0",
+            "ALTER TABLE merchant_credits ADD COLUMN IF NOT EXISTS overdue_fee_cop FLOAT DEFAULT 0.0",
+            "ALTER TABLE merchant_credits ADD COLUMN IF NOT EXISTS used_commission_cop FLOAT DEFAULT 0.0",
+            "ALTER TABLE merchant_credits ADD COLUMN IF NOT EXISTS deadline_started_at TIMESTAMP NULL",
+            "ALTER TABLE products ADD COLUMN IF NOT EXISTS supplier_has_iva BOOLEAN DEFAULT FALSE",
+            "ALTER TABLE products ADD COLUMN IF NOT EXISTS supplier_iva_rate FLOAT DEFAULT 0.0",
+            "ALTER TABLE products ADD COLUMN IF NOT EXISTS supplier_withholding_rate FLOAT DEFAULT 0.0",
+            "ALTER TABLE products ADD COLUMN IF NOT EXISTS compensation_budget_cop FLOAT DEFAULT 0.0",
+            "ALTER TABLE products ADD COLUMN IF NOT EXISTS matrix_reserve_cop FLOAT DEFAULT 0.0",
+            "ALTER TABLE products ADD COLUMN IF NOT EXISTS travel_pool_cop FLOAT DEFAULT 0.0",
+            "ALTER TABLE products ADD COLUMN IF NOT EXISTS company_profit_cop FLOAT DEFAULT 0.0",
+            "ALTER TABLE products ADD COLUMN IF NOT EXISTS shipping_cost_cop FLOAT DEFAULT 0.0",
+        ]
+
         try:
-            db.execute(text("DELETE FROM withholding_records WHERE created_at < '2026-11-01 00:00:00';"))
-        except Exception as _w_err:
-            print(f"[MAIN] Note on withholding_records cleanup: {_w_err}")
-        # Limpieza de pedidos de prueba de E-Commerce (Pedidos #2 al #11)
-        # Se eliminan en orden: order_items -> payment_transactions -> orders
-        # Mantiene intactos al 100% los saldos de monedero de los usuarios
+            with engine.begin() as conn:
+                for stmt in schema_statements:
+                    try:
+                        conn.execute(text(stmt))
+                    except Exception:
+                        pass
+            print("[MAIN] Applied consolidated schema patches successfully", flush=True)
+        except Exception as e:
+            print(f"[MAIN] Warning applying schema patches: {e}", flush=True)
+
+        # Ensure all merchants have a cryptographically secure magic_token
         try:
-            db.execute(text("DELETE FROM order_items WHERE order_id <= 11;"))
-            db.execute(text("DELETE FROM payment_transactions WHERE order_id <= 11;"))
-            db.execute(text("DELETE FROM orders WHERE id <= 11;"))
-            print("[MAIN] Deleted test orders #2 through #11 successfully", flush=True)
-        except Exception as _ord_err:
-            print(f"[MAIN] Note on test orders cleanup: {_ord_err}", flush=True)
-        db.commit()
-        db.close()
-        print("[MAIN] Applied DB patches successfully")
-    except Exception as e:
-        print(f"[MAIN] Failed to apply merchants DB patch (might already exist or SQLite syntax issue): {e}")
+            import uuid
+            with engine.begin() as conn:
+                rows = conn.execute(text("SELECT id FROM merchants WHERE magic_token IS NULL OR magic_token = '' OR magic_token = 'null'")).fetchall()
+                for row in rows:
+                    conn.execute(
+                        text("UPDATE merchants SET magic_token = :tok WHERE id = :mid"),
+                        {"tok": str(uuid.uuid4()), "mid": row[0]}
+                    )
+        except Exception as _m_err:
+            print(f"[MAIN] Could not batch update magic_tokens: {_m_err}", flush=True)
 
     import asyncio
     asyncio.create_task(auto_sync_trm_task())
@@ -352,13 +281,6 @@ def _log_startup():
 # ========================================================
 # CORS - allow frontend development origins
 # ========================================================
-# Default allowed origins for local frontend development.
-# If you use Next.js, set `NEXT_PUBLIC_API_BASE` in the frontend to the
-# backend base URL (for example `http://localhost:8000`) and optionally set
-# the backend env var `FRONTEND_ORIGIN` to your frontend origin (e.g.
-# `http://localhost:3000`). The backend will also look for an env var named
-# `NEXT_PUBLIC_API_BASE` and add it to allowed origins if present (useful in
-# some dev setups where the same variable is shared).
 FRONTEND_ORIGINS = [
     "http://localhost:3000",
     "http://127.0.0.1:3000",
@@ -374,8 +296,6 @@ env_frontend = os.getenv("FRONTEND_ORIGIN")
 if env_frontend:
     FRONTEND_ORIGINS.append(env_frontend)
 
-# If the frontend exposes NEXT_PUBLIC_API_BASE in the environment for dev,
-# we add it to allowed origins as well (not strictly necessary, but convenient).
 env_next_public = os.getenv("NEXT_PUBLIC_API_BASE")
 if env_next_public:
     FRONTEND_ORIGINS.append(env_next_public)
@@ -454,12 +374,12 @@ async def security_and_anti_scraping_middleware(request, call_next):
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Permissions-Policy"] = "geolocation=(self), camera=(self), microphone=()"
     response.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive, nosnippet, noimageindex"
-    response.headers["Content-Security-Policy"] = "frame-ancestors 'none';"
+    if "content-security-policy" not in response.headers:
+        response.headers["Content-Security-Policy"] = "frame-ancestors 'none';"
     if "server" in response.headers:
         del response.headers["server"]
 
     return response
-
 
 
 print("DEBUG: [MAIN] Importing payments router...", flush=True)

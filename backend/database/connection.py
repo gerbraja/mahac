@@ -49,9 +49,25 @@ print(f"ðŸ”Œ DATABASE URL: {DATABASE_URL}", flush=True)
 # Create engine
 print("DEBUG: Calling create_engine...", flush=True)
 try:
-    # Remove pool_pre_ping temporarily to reduce complexity if it's causing hangs
-    engine = create_engine(DATABASE_URL, connect_args=connect_args)
-    print("DEBUG: Engine created successfully (pre_ping=False)", flush=True)
+    if DATABASE_URL.startswith("sqlite"):
+        engine = create_engine(DATABASE_URL, connect_args=connect_args)
+    else:
+        # Optimized pool for Cloud SQL (db-f1-micro / low-RAM instances):
+        # - pool_size=2, max_overflow=3 caps max connections per Cloud Run instance to 5 (down from 15)
+        # - pool_recycle=300 closes & recycles connections older than 5 min so PostgreSQL frees backend RAM
+        # - pool_pre_ping=True validates connections before checkout
+        # - pool_use_lifo=True reuses active connections first, allowing idle overflow connections to close
+        engine = create_engine(
+            DATABASE_URL,
+            connect_args=connect_args,
+            pool_size=int(os.getenv("DB_POOL_SIZE", "2")),
+            max_overflow=int(os.getenv("DB_MAX_OVERFLOW", "3")),
+            pool_timeout=30,
+            pool_recycle=300,
+            pool_pre_ping=True,
+            pool_use_lifo=True,
+        )
+    print("DEBUG: Engine created successfully with optimized connection pool", flush=True)
 except Exception as e:
     print(f"DEBUG: Engine creation FAILED: {e}", flush=True)
     # Don't raise yet, let sessionmaker fail if needed, or maybe return dumb engine?
