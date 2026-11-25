@@ -747,3 +747,81 @@ def test_firebase_init_uses_env_json_secret(monkeypatch):
         "mock-cred-obj",
         options={"databaseURL": firebase_init.FIREBASE_DATABASE_URL},
     )
+
+
+# ==============================================================================
+# 10. KYC Gemini 4 Hydrogen -> Neon Fallback, Header Auth & Thinking Config
+# ==============================================================================
+
+
+def test_kyc_gemini_model_order_headers_and_fallback(monkeypatch):
+    from backend.services import kyc_ai_service
+
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy_test_gemini_key")
+    monkeypatch.delenv("GEMINI_KYC_MODELS", raising=False)
+
+    calls = []
+
+    class FakeResponse:
+        def __init__(self, status_code, body):
+            self.status_code = status_code
+            self._body = body
+            self.text = str(body)
+
+        def json(self):
+            return self._body
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def post(self, url, json=None, headers=None):
+            calls.append((url, json, headers))
+            if len(calls) == 1:
+                return FakeResponse(429, {"error": {"code": 429, "message": "Rate limit"}})
+            return FakeResponse(
+                200,
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {"thought": True, "text": "thinking..."},
+                                    {"text": '{"valid": true, "details": {"rut_nit": "123"}, "reason": "OK"}'},
+                                ]
+                            }
+                        }
+                    ]
+                },
+            )
+
+    with patch.object(kyc_ai_service.httpx, "Client", FakeClient):
+        result = kyc_ai_service.validate_documents_with_gemini(
+            (b"%PDF-1.4", "application/pdf"),
+            (b"\xff\xd8\xff", "image/jpeg"),
+            (b"%PDF-1.4", "application/pdf"),
+            {},
+        )
+
+    assert result["valid"] is True
+    assert result["details"]["rut_nit"] == "123"
+    assert len(calls) == 2
+
+    first_url, first_json, first_headers = calls[0]
+    second_url, second_json, second_headers = calls[1]
+    assert first_url.endswith("/models/gemini-4-hydrogen:generateContent")
+    assert "?key=" not in first_url
+    assert second_url.endswith("/models/gemini-4-neon:generateContent")
+    assert "?key=" not in second_url
+    assert first_headers.get("x-goog-api-key") == "dummy_test_gemini_key"
+    assert second_headers.get("x-goog-api-key") == "dummy_test_gemini_key"
+    assert first_json["generationConfig"]["responseMimeType"] == "application/json"
+    assert first_json["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "LOW"
+    assert second_json["generationConfig"]["responseMimeType"] == "application/json"
+    assert second_json["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "LOW"

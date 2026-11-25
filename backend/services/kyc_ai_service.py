@@ -129,17 +129,21 @@ def validate_documents_with_gemini(rut_tuple, cedula_tuple, bank_tuple, user_dat
         if not api_key:
             raise ValueError("GEMINI_API_KEY environment variable is not configured.")
 
-        # Try models in order of speed and stability
-        models_to_try = ["gemini-2.5-flash", "gemini-3.8-flash", "gemini-2.5-pro"]
+        env_models = [m.strip() for m in os.getenv("GEMINI_KYC_MODELS", "").split(",") if m.strip()]
+        models_to_try = env_models or ["gemini-4-hydrogen", "gemini-4-neon", "gemini-3.8-flash"]
         response = None
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
 
         logger.info("Sending RUT + Bank Certificate to Gemini API...")
         with httpx.Client(timeout=60.0) as client:
             for m in models_to_try:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={api_key}"
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"
+                gen_config = {"responseMimeType": "application/json"}
+                if m.startswith("gemini-4-"):
+                    gen_config["thinkingConfig"] = {"thinkingLevel": "LOW"}
+                req_payload = {**payload, "generationConfig": gen_config}
                 try:
-                    res = client.post(url, json=payload, headers=headers)
+                    res = client.post(url, json=req_payload, headers=headers)
                     if res.status_code == 200:
                         response = res
                         logger.info(f"Successfully processed KYC with model: {m}")
@@ -156,9 +160,13 @@ def validate_documents_with_gemini(rut_tuple, cedula_tuple, bank_tuple, user_dat
 
         res_json = response.json()
         
-        # Extract candidate text
+        # Extract candidate text safely ignoring internal thought parts
         try:
-            text_response = res_json['candidates'][0]['content']['parts'][0]['text'].strip()
+            parts = res_json["candidates"][0]["content"]["parts"]
+            text_parts = [p["text"] for p in parts if isinstance(p, dict) and not p.get("thought") and "text" in p]
+            if not text_parts:
+                raise IndexError("No non-thought text parts in Gemini response")
+            text_response = "\n".join(text_parts).strip()
         except (KeyError, IndexError) as err:
             logger.error(f"Malformed Gemini API response: {res_json}")
             raise ValueError("Malformed response from Gemini API")
