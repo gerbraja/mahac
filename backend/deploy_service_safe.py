@@ -9,14 +9,12 @@ def deploy_service():
     env_path = os.path.join(os.path.dirname(__file__), ".env")
     load_dotenv(env_path)
 
-    email_sender = os.getenv("EMAIL_SENDER", "")
-    email_password = os.getenv("EMAIL_PASSWORD", "")
-    smtp_server = os.getenv("SMTP_SERVER", "smtp-relay.brevo.com")
+    email_sender = os.getenv("EMAIL_SENDER", "soporte@tuempresainternacional.online")
+    smtp_server = os.getenv("SMTP_SERVER", "smtp.mailgun.org")
     smtp_port = os.getenv("SMTP_PORT", "587")
 
-    gemini_api_key = os.getenv("GEMINI_API_KEY", "AIzaSyABcha3m2_Pa-fIIKjf3lTIkZ_B2sMIWSE")
-
-    # Safety check disabled for Mailgun
+    # Secrets (DB_PASS, GEMINI_API_KEY, SECRET_KEY, CRON_SECRET, WOMPI_*, etc.)
+    # live in GCP Secret Manager; --update-env-vars updates non-secret config only.
 
     cmd = [
         r"C:\Users\mahac\AppData\Local\Google\Cloud SDK\google-cloud-sdk\bin\gcloud.cmd",
@@ -26,17 +24,14 @@ def deploy_service():
         "--project", "tei-mlm-prod",
         "--allow-unauthenticated",
         "--port", "8000",
-        "--set-env-vars",
+        "--update-env-vars",
         f"CLOUD_SQL_CONNECTION_NAME=tei-mlm-prod:us-central1:mlm-db-us," +
         f"DB_USER=postgres," +
-        f"DB_PASS=AdminPostgres2025," +
         f"DB_NAME=tiendavirtual," +
         f"PYTHONPATH=/app," +
         f"SMTP_SERVER={smtp_server}," +
         f"SMTP_PORT={smtp_port}," +
-        f"EMAIL_SENDER={email_sender}," +
-        f"EMAIL_PASSWORD={email_password}," +
-        f"GEMINI_API_KEY={gemini_api_key}",
+        f"EMAIL_SENDER={email_sender}",
         "--add-cloudsql-instances=tei-mlm-prod:us-central1:mlm-db-us"
     ]
     

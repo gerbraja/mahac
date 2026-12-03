@@ -12,7 +12,10 @@ $DB_REGION = "us-central1"
 $DB_NAME = "tiendavirtual"
 $BACKEND_SERVICE = "mlm-backend"
 $FRONTEND_BUCKET = "tuempresainternacional-frontend"
-$DB_PASSWORD = "AdminPostgres2025"
+$DB_PASSWORD = $env:DB_PASSWORD
+if ([string]::IsNullOrWhiteSpace($DB_PASSWORD)) {
+    throw "Set DB_PASSWORD environment variable before running deploy_auto.ps1"
+}
 
 Write-Host "Step 1: Creating/Configuring Google Cloud Project" -ForegroundColor Yellow
 try {
@@ -47,25 +50,15 @@ Write-Host "Database created/checked. Connection: $CONNECTION_NAME" -ForegroundC
 
 Write-Host "Step 4: Deploying Backend to Cloud Run" -ForegroundColor Yellow
 
-# Read GEMINI_API_KEY from .env (one directory up since we are about to enter backend)
-$GEMINI_KEY = ""
-if (Test-Path ".env") {
-    $env_content = Get-Content ".env"
-    foreach ($line in $env_content) {
-        if ($line -match "^GEMINI_API_KEY=(.*)") {
-            $GEMINI_KEY = $Matches[1].Trim().Trim("'").Trim('"')
-        }
-    }
-}
-
+# Note: Secrets (DB_PASS, GEMINI_API_KEY, SECRET_KEY, CRON_SECRET, etc.) live in Secret Manager.
 Set-Location backend
 
-# Deploy Backend
+# Deploy Backend (non-secret configuration only)
 gcloud run deploy $BACKEND_SERVICE `
     --source . `
     --region $REGION `
     --allow-unauthenticated `
-    --set-env-vars="CLOUD_SQL_CONNECTION_NAME=$CONNECTION_NAME,DB_USER=postgres,DB_PASS=$DB_PASSWORD,DB_NAME=$DB_NAME,GEMINI_API_KEY=$GEMINI_KEY" `
+    --update-env-vars="CLOUD_SQL_CONNECTION_NAME=$CONNECTION_NAME,DB_USER=postgres,DB_NAME=$DB_NAME" `
     --add-cloudsql-instances=$CONNECTION_NAME `
     --port=8000 `
     -q

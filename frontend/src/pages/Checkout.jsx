@@ -3,7 +3,7 @@ import { useCart } from "../context/CartContext";
 import { useNavigate } from "react-router-dom";
 import { api } from "../api/api";
 import { motion, AnimatePresence } from 'framer-motion';
-import { Country, State, City } from 'country-state-city';
+import { State, getCitiesOfStateAsync } from '../utils/geoData';
 import { COLOMBIA_DIVIPOLA_COMPLETO } from '../data/colombiaDivipolaCompleto';
 
 export default function Checkout() {
@@ -25,6 +25,17 @@ export default function Checkout() {
     const [selectedCountryCode, setSelectedCountryCode] = useState("CO");
     const [selectedStateCode, setSelectedStateCode] = useState("");
     const [shippingDivipola, setShippingDivipola] = useState("");
+    const [availableCities, setAvailableCities] = useState([]);
+
+    useEffect(() => {
+        let cancelled = false;
+        getCitiesOfStateAsync(selectedCountryCode, selectedStateCode).then((cities) => {
+            if (!cancelled) setAvailableCities(cities);
+        });
+        return () => {
+            cancelled = true;
+        };
+    }, [selectedCountryCode, selectedStateCode]);
 
     // Payment Method State
     const [paymentMethod, setPaymentMethod] = useState("");
@@ -386,7 +397,7 @@ export default function Checkout() {
                                             disabled={!selectedStateCode}
                                         >
                                             <option value="">Selecciona...</option>
-                                            {City.getCitiesOfState(selectedCountryCode, selectedStateCode).map((city) => (
+                                            {availableCities.map((city) => (
                                                 <option key={city.name} value={city.name}>
                                                     {city.name}
                                                 </option>

@@ -1,7 +1,7 @@
 import { useState, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import { api } from "../../api/api";
-import { Country, State, City } from 'country-state-city';
+import { Country, State, getCitiesOfStateAsync } from '../../utils/geoData';
 import { COLOMBIA_ZIP_CODES } from '../../data/colombiaZipCodes';
 import { COLOMBIA_DIVIPOLA_COMPLETO } from '../../data/colombiaDivipolaCompleto';
 
@@ -39,6 +39,17 @@ export default function RegisterForm({ referralCode = "", onSuccess = null, onBa
     const [showTerms, setShowTerms] = useState(false);
     const [selectedCountryCode, setSelectedCountryCode] = useState("CO");
     const [selectedStateCode, setSelectedStateCode] = useState("");
+    const [availableCities, setAvailableCities] = useState([]);
+
+    useEffect(() => {
+        let cancelled = false;
+        getCitiesOfStateAsync(selectedCountryCode, selectedStateCode).then((cities) => {
+            if (!cancelled) setAvailableCities(cities);
+        });
+        return () => {
+            cancelled = true;
+        };
+    }, [selectedCountryCode, selectedStateCode]);
 
     // Extraer solo el username si referralCode es una URL completa
     const getExtractedReferral = (code) => {
@@ -808,7 +819,7 @@ export default function RegisterForm({ referralCode = "", onSuccess = null, onBa
                                 <label style={{ display: "block", color: "#1e3a8a", fontWeight: "500", marginBottom: "0.5rem" }}>
                                     Ciudad *
                                 </label>
-                                {selectedStateCode && City.getCitiesOfState(selectedCountryCode, selectedStateCode).length > 0 ? (
+                                {selectedStateCode && availableCities.length > 0 ? (
                                     <select
                                         name="city"
                                         value={formData.city}
@@ -825,7 +836,7 @@ export default function RegisterForm({ referralCode = "", onSuccess = null, onBa
                                         }}
                                     >
                                         <option value="">Selecciona...</option>
-                                        {City.getCitiesOfState(selectedCountryCode, selectedStateCode).map((city) => (
+                                        {availableCities.map((city) => (
                                             <option key={city.name} value={city.name}>
                                                 {city.name}
                                             </option>

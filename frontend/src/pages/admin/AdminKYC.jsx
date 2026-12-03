@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { api } from '../../api/api';
 import { useAdmin } from '../../context/AdminContext';
-import { State } from 'country-state-city';
+import { State } from '../../utils/geoData';
 import { COLOMBIA_DIVIPOLA_COMPLETO } from '../../data/colombiaDivipolaCompleto';
 import { COLOMBIA_RETEICA_TARIFAS, getReteicaForCity } from '../../data/colombiaReteicaTarifas';
 

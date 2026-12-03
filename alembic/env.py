@@ -1,7 +1,13 @@
 from __future__ import with_statement
 import os
 import sys
+from pathlib import Path
 from logging.config import fileConfig
+
+# Ensure repository root is importable regardless of working directory
+REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
 
 from sqlalchemy import engine_from_config, pool
 from alembic import context

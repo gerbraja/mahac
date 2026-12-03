@@ -8,9 +8,19 @@ from alembic import op
 import sqlalchemy as sa
 from datetime import datetime
 
+# revision identifiers, used by Alembic.
+revision = '0005_create_sponsorship_commissions'
+down_revision = '0004_add_payment_transactions'
+branch_labels = None
+depends_on = None
+
 
 def upgrade():
     """Create the sponsorship_commissions table"""
+    bind = op.get_bind()
+    if sa.inspect(bind).has_table('sponsorship_commissions'):
+        return
+
     op.create_table(
         'sponsorship_commissions',
         sa.Column('id', sa.Integer(), primary_key=True, index=True),

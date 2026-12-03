@@ -15,7 +15,7 @@ DB_INSTANCE="mlm-db"
 DB_NAME="tiendavirtual"
 BACKEND_SERVICE="mlm-backend"
 FRONTEND_BUCKET="tuempresainternacional-frontend"
-DB_PASSWORD="AdminPostgres2025" # Injected Password
+DB_PASSWORD="${DB_PASSWORD:?Set DB_PASSWORD env var before running deploy_auto.sh}"
 
 # Colors for output
 GREEN='\033[0.32m'
@@ -61,14 +61,12 @@ echo ""
 echo -e "${YELLOW}Step 4: Deploying Backend to Cloud Run${NC}"
 cd backend
 
+# Secrets (DB_PASS, GEMINI_API_KEY, SECRET_KEY, CRON_SECRET, etc.) live in Secret Manager.
 gcloud run deploy $BACKEND_SERVICE \
   --source . \
   --region $REGION \
   --allow-unauthenticated \
-  --set-env-vars="CLOUD_SQL_CONNECTION_NAME=$CONNECTION_NAME" \
-  --set-env-vars="DB_USER=postgres" \
-  --set-env-vars="DB_PASS=$DB_PASSWORD" \
-  --set-env-vars="DB_NAME=$DB_NAME" \
+  --update-env-vars="CLOUD_SQL_CONNECTION_NAME=$CONNECTION_NAME,DB_USER=postgres,DB_NAME=$DB_NAME" \
   --add-cloudsql-instances=$CONNECTION_NAME \
   --port=8000 \
   -q
