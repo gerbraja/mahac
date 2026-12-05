@@ -1,166 +1,304 @@
-from sqlalchemy.orm import Session
-from sqlalchemy import func
-from datetime import datetime, timedelta
-from backend.database.models.unilevel import UnilevelMember, UnilevelCommission
-from backend.database.models.user import User
+from datetime import datetime
+from typing import Optional
 
-def process_monthly_closing(db: Session):
+from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from backend.database.models.global_pool import (
+    GlobalPool,
+    GlobalPoolDistribution,
+    GlobalPoolPayout,
+)
+from backend.database.models.monthly_closing_run import MonthlyClosingRun
+from backend.database.models.order import Order
+from backend.database.models.qualified_rank import QualifiedRank, UserQualifiedRank
+from backend.database.models.unilevel import UnilevelCommission, UnilevelMember
+from backend.database.models.user import User
+from backend.utils.concurrency import lock_users_ordered
+
+
+class ClosingAlreadyExecutedError(Exception):
+    """Raised when a monthly closing run is attempted more than once for the same YYYY-MM period."""
+
+
+MASTER_POOL_NAME = "Master Pool"
+
+
+def _resolve_period_bounds(period: Optional[str] = None) -> tuple[str, datetime, datetime]:
+    if period is not None:
+        raw = period.strip()
+        parts = raw.split("-")
+        if len(parts) != 2 or len(parts[0]) != 4 or len(parts[1]) != 2:
+            raise ValueError(f"Periodo inválido '{period}'. Formato esperado YYYY-MM.")
+        year = int(parts[0])
+        month = int(parts[1])
+        if not (1 <= month <= 12):
+            raise ValueError(f"Mes inválido en periodo '{period}'.")
+    else:
+        now = datetime.utcnow()
+        year, month = now.year, now.month
+
+    period_str = f"{year:04d}-{month:02d}"
+    start_dt = datetime(year, month, 1)
+    end_dt = datetime(year + 1, 1, 1) if month == 12 else datetime(year, month + 1, 1)
+    return period_str, start_dt, end_dt
+
+
+def _acquire_closing_run(db: Session, closing_type: str, period: str) -> MonthlyClosingRun:
+    existing = (
+        db.query(MonthlyClosingRun)
+        .filter(
+            MonthlyClosingRun.closing_type == closing_type,
+            MonthlyClosingRun.period == period,
+        )
+        .first()
+    )
+    if existing:
+        raise ClosingAlreadyExecutedError(
+            f"El cierre '{closing_type}' del periodo {period} ya fue ejecutado."
+        )
+
+    run = MonthlyClosingRun(
+        closing_type=closing_type,
+        period=period,
+        status="running",
+        processed_count=0,
+        total_distributed_usd=0.0,
+        executed_at=datetime.utcnow(),
+    )
+    db.add(run)
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ClosingAlreadyExecutedError(
+            f"El cierre '{closing_type}' del periodo {period} ya fue ejecutado."
+        ) from exc
+    return run
+
+
+def process_monthly_closing(db: Session, period: Optional[str] = None):
     """
-    Executes the Monthly Closing process (e.g., on the 27th).
-    
-    Logic:
-    1. Identify the period (e.g., current month).
-    2. For each user in the Unilevel Network:
-       - Sum their total 'unilevel' commissions earned in this period.
-       - Calculate 50% Matching Bonus.
-       - Pay this bonus to their Direct Sponsor.
+    Executes the Monthly Closing process (Matching Bonus 50% + Crypto Bonus 10%)
+    at most once per YYYY-MM period.
     """
-    
-    # Define period: Start of current month to now
+    period_str, start_dt, end_dt = _resolve_period_bounds(period)
+    run = _acquire_closing_run(db, "unilevel_matching", period_str)
     now = datetime.utcnow()
-    start_of_month = datetime(now.year, now.month, 1)
-    
-    # Get all Unilevel Members
+
     members = db.query(UnilevelMember).all()
-    
-    results = []
-    
+    pending_entries = []
+
     for member in members:
-        # 1. Calculate total unilevel earnings for this member in the period
-        total_earnings = db.query(func.sum(UnilevelCommission.commission_amount)).filter(
-            UnilevelCommission.user_id == member.user_id,
-            UnilevelCommission.type == 'unilevel',
-            UnilevelCommission.created_at >= start_of_month
-        ).scalar() or 0.0
-        
-        if total_earnings > 0:
-            # 2. Calculate Matching Bonus (50%)
-            matching_bonus = float(total_earnings) * 0.50
-            
-            # 3. Calculate Crypto Loyalty Bonus (10%)
-            crypto_bonus = float(total_earnings) * 0.10
-            
-            # 4. Find Sponsor
-            if member.sponsor:
-                sponsor_id = member.sponsor.user_id
-                
-                # 5. Create Commission Records
-                
-                # A) Matching Bonus (Fiat/Cash)
-                comm_match = UnilevelCommission(
-                    user_id=sponsor_id,
-                    sale_amount=float(total_earnings),
-                    commission_amount=matching_bonus,
-                    level=1,
-                    type="matching_monthly_closing",
-                    created_at=now
-                )
-                db.add(comm_match)
-                
-                # B) Crypto Bonus (Tokens)
-                comm_crypto = UnilevelCommission(
-                    user_id=sponsor_id,
-                    sale_amount=float(total_earnings),
-                    commission_amount=crypto_bonus,
-                    level=1,
-                    type="crypto_bonus",
-                    created_at=now
-                )
-                db.add(comm_crypto)
-                
-                # 6. Update Sponsor Balances
-                sponsor_user = db.query(User).filter(User.id == sponsor_id).with_for_update().first()
-                if sponsor_user:
-                    # Update Fiat Balance
-                    sponsor_user.available_balance = (sponsor_user.available_balance or 0.0) + matching_bonus
-                    sponsor_user.monthly_earnings = (sponsor_user.monthly_earnings or 0.0) + matching_bonus
-                    sponsor_user.total_earnings = (sponsor_user.total_earnings or 0.0) + matching_bonus
-                    
-                    # Update Crypto Balance
-                    sponsor_user.crypto_balance = (sponsor_user.crypto_balance or 0.0) + crypto_bonus
-                
-                results.append({
+        total_earnings = (
+            db.query(func.sum(UnilevelCommission.commission_amount))
+            .filter(
+                UnilevelCommission.user_id == member.user_id,
+                UnilevelCommission.type == "unilevel",
+                UnilevelCommission.created_at >= start_dt,
+                UnilevelCommission.created_at < end_dt,
+            )
+            .scalar()
+            or 0.0
+        )
+
+        if total_earnings > 0 and member.sponsor:
+            pending_entries.append(
+                {
                     "beneficiary_id": member.user_id,
-                    "sponsor_id": sponsor_id,
-                    "base_earnings": total_earnings,
-                    "matching_bonus": matching_bonus,
-                    "crypto_bonus": crypto_bonus
-                })
-    
+                    "sponsor_id": member.sponsor.user_id,
+                    "base_earnings": float(total_earnings),
+                    "matching_bonus": round(float(total_earnings) * 0.50, 4),
+                    "crypto_bonus": round(float(total_earnings) * 0.10, 4),
+                }
+            )
+
+    locked_sponsors = lock_users_ordered(db, [e["sponsor_id"] for e in pending_entries])
+    results = []
+    total_matching_usd = 0.0
+
+    for entry in pending_entries:
+        sponsor_id = entry["sponsor_id"]
+        matching_bonus = entry["matching_bonus"]
+        crypto_bonus = entry["crypto_bonus"]
+        base_earnings = entry["base_earnings"]
+
+        db.add(
+            UnilevelCommission(
+                user_id=sponsor_id,
+                sale_amount=base_earnings,
+                commission_amount=matching_bonus,
+                level=1,
+                type="matching_monthly_closing",
+                created_at=now,
+            )
+        )
+        db.add(
+            UnilevelCommission(
+                user_id=sponsor_id,
+                sale_amount=base_earnings,
+                commission_amount=crypto_bonus,
+                level=1,
+                type="crypto_bonus",
+                created_at=now,
+            )
+        )
+
+        sponsor_user = locked_sponsors.get(sponsor_id)
+        if sponsor_user:
+            sponsor_user.available_balance = round(
+                (sponsor_user.available_balance or 0.0) + matching_bonus, 4
+            )
+            sponsor_user.monthly_earnings = round(
+                (sponsor_user.monthly_earnings or 0.0) + matching_bonus, 4
+            )
+            sponsor_user.total_earnings = round(
+                (sponsor_user.total_earnings or 0.0) + matching_bonus, 4
+            )
+            sponsor_user.crypto_balance = round(
+                (sponsor_user.crypto_balance or 0.0) + crypto_bonus, 4
+            )
+
+        total_matching_usd += matching_bonus
+        results.append(entry)
+
+    run.status = "completed"
+    run.processed_count = len(results)
+    run.total_distributed_usd = round(total_matching_usd, 4)
+    run.executed_at = now
     db.commit()
     return results
 
-def process_global_pool(db: Session):
-    """
-    Calculate and distribute the Global Pool Bonus (10% of Global PV).
-    7% of the Pool is shared among each Diamond Rank level.
-    """
-    from backend.database.models.order import Order
-    from backend.database.models.qualified_rank import QualifiedRank, UserQualifiedRank
-    # from backend.database.models.global_pool import GlobalPoolCommission
-    from backend.database.models.user import User
-    from sqlalchemy import func
-    from datetime import datetime, timedelta
 
+def process_global_pool(db: Session, period: Optional[str] = None):
+    """
+    Calculate and distribute the Global Pool Bonus (10% of Global PV, 7% per Diamond Rank)
+    at most once per YYYY-MM period using GlobalPoolDistribution and GlobalPoolPayout.
+    """
+    period_str, start_dt, end_dt = _resolve_period_bounds(period)
+    run = _acquire_closing_run(db, "global_pool", period_str)
     now = datetime.utcnow()
-    start_date = now - timedelta(days=30) # Rough approximation
-    
-    # Sum PV of paid orders
-    total_pv = db.query(func.sum(Order.total_pv)).filter(
-        Order.status == "paid",
-        Order.created_at >= start_date
-    ).scalar() or 0.0
-    
-    pool_amount = total_pv * 0.10 # 10% of Global PV
-    
+
+    pool = (
+        db.query(GlobalPool)
+        .filter(GlobalPool.name == MASTER_POOL_NAME)
+        .with_for_update()
+        .first()
+    )
+    if not pool:
+        pool = GlobalPool(name=MASTER_POOL_NAME, total_accumulated=0.0, current_balance=0.0)
+        db.add(pool)
+        db.flush()
+
+    total_pv = float(
+        db.query(func.sum(Order.total_pv))
+        .filter(
+            Order.status.in_(
+                ["paid", "en_preparacion", "pendiente_envio", "enviado", "completado"]
+            ),
+            Order.created_at >= start_dt,
+            Order.created_at < end_dt,
+        )
+        .scalar()
+        or 0.0
+    )
+    pool_amount = round(total_pv * 0.10, 4)
+
     results = {
+        "period": period_str,
         "total_pv": total_pv,
         "pool_amount": pool_amount,
-        "distributions": []
+        "distributions": [],
     }
 
     if pool_amount <= 0:
+        run.status = "completed"
+        run.processed_count = 0
+        run.total_distributed_usd = 0.0
+        run.executed_at = now
+        db.commit()
         return results
 
-    # Distribute to Diamond Ranks
     diamond_ranks = [
-        "Diamante", "Diamante Azul", "Diamante Rojo", "Diamante Negro", 
-        "Diamante Corona", "Corona Azul", "Corona Roja", "Corona Negra"
+        "Diamante",
+        "Diamante Azul",
+        "Diamante Rojo",
+        "Diamante Negro",
+        "Diamante Corona",
+        "Diamante Corona Azul",
+        "Diamante Corona Rojo",
+        "Diamante Corona Negro",
     ]
-    
+
+    rank_batches = []
+    all_user_ids = []
     for rank_name in diamond_ranks:
         rank = db.query(QualifiedRank).filter(QualifiedRank.name == rank_name).first()
         if not rank:
             continue
-            
-        qualified_users = db.query(UserQualifiedRank).filter(UserQualifiedRank.rank_id == rank.id).all()
+        qualified_users = (
+            db.query(UserQualifiedRank)
+            .filter(UserQualifiedRank.rank_id == rank.id)
+            .all()
+        )
+        if qualified_users:
+            rank_batches.append((rank_name, qualified_users))
+            all_user_ids.extend(uqr.user_id for uqr in qualified_users)
+
+    locked_users = lock_users_ordered(db, all_user_ids)
+    total_distributed_usd = 0.0
+    payout_count = 0
+
+    for rank_name, qualified_users in rank_batches:
         count = len(qualified_users)
-        
-        if count > 0:
-            share_pool = pool_amount * 0.07 # 7% of the Pool
-            amount_per_user = share_pool / count
-            
-            for uqr in qualified_users:
-                comm = GlobalPoolCommission(
+        share_pool = round(pool_amount * 0.07, 4)
+        amount_per_user = round(share_pool / count, 4)
+
+        dist_record = GlobalPoolDistribution(
+            pool_id=pool.id,
+            rank_name=rank_name,
+            distribution_date=now,
+            total_distributed=share_pool,
+            amount_per_user=amount_per_user,
+            user_count=count,
+            created_at=now,
+        )
+        db.add(dist_record)
+        db.flush()
+
+        for uqr in qualified_users:
+            db.add(
+                GlobalPoolPayout(
+                    distribution_id=dist_record.id,
                     user_id=uqr.user_id,
                     amount=amount_per_user,
-                    pool_total=pool_amount,
-                    rank_name=rank_name,
-                    period=now.strftime("%Y-%m")
+                    created_at=now,
                 )
-                db.add(comm)
-                
-                user = db.query(User).filter(User.id == uqr.user_id).with_for_update().first()
-                if user:
-                    user.total_earnings = (user.total_earnings or 0.0) + amount_per_user
-                    user.available_balance = (user.available_balance or 0.0) + amount_per_user
-            
-            results["distributions"].append({
+            )
+            user = locked_users.get(uqr.user_id)
+            if user:
+                user.total_earnings = round((user.total_earnings or 0.0) + amount_per_user, 4)
+                user.available_balance = round((user.available_balance or 0.0) + amount_per_user, 4)
+                user.monthly_earnings = round((user.monthly_earnings or 0.0) + amount_per_user, 4)
+            payout_count += 1
+
+        total_distributed_usd += share_pool
+        results["distributions"].append(
+            {
                 "rank": rank_name,
                 "count": count,
                 "share_pool": share_pool,
-                "amount_per_user": amount_per_user
-            })
-    
+                "amount_per_user": amount_per_user,
+            }
+        )
+
+    if total_distributed_usd > 0:
+        pool.current_balance = max(0.0, round((pool.current_balance or 0.0) - total_distributed_usd, 4))
+
+    run.status = "completed"
+    run.processed_count = payout_count
+    run.total_distributed_usd = round(total_distributed_usd, 4)
+    run.executed_at = now
     db.commit()
     return results

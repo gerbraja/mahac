@@ -12,7 +12,10 @@ from backend.database.models.order import Order
 from backend.database.models.sponsorship import SponsorshipCommission
 from backend.database.models.withdrawal import WithdrawalRequest
 from backend.database.models.compliance_record import ComplianceRecord
-from backend.mlm.services.closing_service import process_monthly_closing
+from backend.mlm.services.closing_service import (
+    ClosingAlreadyExecutedError,
+    process_monthly_closing,
+)
 from backend.mlm.services.pool_service import distribute_monthly_pools
 from backend.mlm.services.payment_service import process_successful_payment
 from backend.routers.admin_modules.deps import get_current_admin_user, get_superadmin_user
@@ -33,6 +36,8 @@ def trigger_monthly_closing(
     try:
         results = process_monthly_closing(db)
         return {"message": "Monthly closing completed successfully", "details": results}
+    except ClosingAlreadyExecutedError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -50,6 +55,8 @@ def trigger_global_pool(
     try:
         distribute_monthly_pools(db)
         return {"message": "Global Pool distributed successfully (Check logs for details)"}
+    except ClosingAlreadyExecutedError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 

@@ -26,110 +26,17 @@ from backend.routers.wallet_modules.common import (
     P2P_TRANSFER_MINIMUM_USD,
     _apply_withholding,
     _calculate_system_usage_fee_usd,
+    compute_pending_releases_for_user,
+    execute_user_release_to_vault,
 )
+from backend.utils.concurrency import verify_transaction_pin
 
 router = APIRouter()
 
 
 @router.get("/summary")
 def get_wallet_summary(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    # 0. Auto-Release Logic (Triggered on View)
-    # Check if today is a payment day (or after) and move funds if eligible
-    try:
-        today_day = datetime.now().day
-        today_month = datetime.now().month
-        today_year = datetime.now().year
-        
-        auto_release_made = False
-        
-        now = datetime.now()
-        
-        # Matrix y Viajes (Día 11+) -> Cutoff: Día 11 del mes actual 00:01:00
-        cutoff_matrix = datetime(today_year, today_month, 11, 0, 1, 0)
-        if now >= cutoff_matrix:
-            cutoff = cutoff_matrix
-            matrix_total = db.query(func.sum(MatrixCommission.amount))\
-                .filter(MatrixCommission.user_id == user.id, MatrixCommission.created_at <= cutoff).scalar() or 0.0
-            
-            pending_matrix = matrix_total - (user.released_matrix or 0.0)
-            pending_matrix = min(pending_matrix, user.available_balance or 0.0)
-            
-            if pending_matrix > 0:
-                user.bank_balance = (user.bank_balance or 0.0) + pending_matrix
-                user.released_matrix = (user.released_matrix or 0.0) + pending_matrix
-                user.available_balance -= pending_matrix
-                if user.available_balance < 0: user.available_balance = 0
-                auto_release_made = True
-
-        # Binario Millonario (Día 21+) -> Cutoff: Día 21 del mes actual 00:01:00
-        cutoff_millionaire = datetime(today_year, today_month, 21, 0, 1, 0)
-        if now >= cutoff_millionaire:
-             cutoff = cutoff_millionaire
-             millionaire_total = db.query(func.sum(BinaryCommission.commission_amount))\
-                .filter(BinaryCommission.user_id == user.id, 
-                        BinaryCommission.type == 'millionaire_level_bonus',
-                        BinaryCommission.created_at <= cutoff).scalar() or 0.0
-                        
-             pending_millionaire = millionaire_total - (user.released_millionaire or 0.0)
-             pending_millionaire = min(pending_millionaire, user.available_balance or 0.0)
-             
-             if pending_millionaire > 0:
-                user.bank_balance = (user.bank_balance or 0.0) + pending_millionaire
-                user.released_millionaire = (user.released_millionaire or 0.0) + pending_millionaire
-                user.available_balance -= pending_millionaire
-                if user.available_balance < 0: user.available_balance = 0
-                auto_release_made = True
-
-        # Cierre General y Unilevel (Día 01+) -> Cutoff: Día 01 del mes actual 00:01:00
-        cutoff_general = datetime(today_year, today_month, 1, 0, 1, 0)
-        if now >= cutoff_general:
-            cutoff = cutoff_general
-            
-            # Binary Normal
-            bin_gen = db.query(func.sum(BinaryCommission.commission_amount))\
-                .filter(BinaryCommission.user_id == user.id, 
-                        BinaryCommission.type != 'millionaire_level_bonus',
-                        BinaryCommission.created_at <= cutoff).scalar() or 0.0
-            
-            # Binary Global
-            bin_global = db.query(func.sum(BinaryGlobalCommission.commission_amount))\
-                .filter(BinaryGlobalCommission.user_id == user.id,
-                        BinaryGlobalCommission.paid_at <= cutoff).scalar() or 0.0
-            
-            uni_gen = db.query(func.sum(UnilevelCommission.commission_amount))\
-                .filter(UnilevelCommission.user_id == user.id, UnilevelCommission.created_at <= cutoff).scalar() or 0.0
-                
-            spon_gen = db.query(func.sum(SponsorshipCommission.commission_amount))\
-                .filter(SponsorshipCommission.sponsor_id == user.id, SponsorshipCommission.created_at <= cutoff).scalar() or 0.0
-                
-            pool_gen = db.query(func.sum(GlobalPoolPayout.amount))\
-                .filter(GlobalPoolPayout.user_id == user.id, GlobalPoolPayout.created_at <= cutoff).scalar() or 0.0
-            
-            # Rank (Qualified)
-            rank_gen = sum(qr.rank.reward_amount for qr in db.query(UserQualifiedRank)
-                           .filter(UserQualifiedRank.user_id == user.id, UserQualifiedRank.achieved_at <= cutoff).all() 
-                           if qr.rank and qr.rank.reward_amount)
-            
-            total_general = bin_gen + bin_global + uni_gen + spon_gen + pool_gen + rank_gen
-            pending_general = total_general - (user.released_general or 0.0)
-            pending_general = min(pending_general, user.available_balance or 0.0)
-            
-            if pending_general > 0:
-                user.bank_balance = (user.bank_balance or 0.0) + pending_general
-                user.released_general = (user.released_general or 0.0) + pending_general
-                user.available_balance -= pending_general
-                if user.available_balance < 0: user.available_balance = 0
-                auto_release_made = True
-                
-        if auto_release_made:
-            db.commit()
-            db.refresh(user)
-            
-    except Exception as e:
-        print(f"Auto-release error: {e}")
-        db.rollback()
-
-    # 1. Frozen Balance Sum & Details
+    # 1. Frozen Balance Sum & Details (pure read-only endpoint)
     frozen_records = db.query(FrozenBalance).filter(
         FrozenBalance.user_id == user.id,
         FrozenBalance.status == "locked"
@@ -209,7 +116,7 @@ def get_wallet_summary(db: Session = Depends(get_db), user: User = Depends(get_c
     # 5. Matching Bonus (50% de comisiones de directos)
     matching_commissions = db.query(UnilevelCommission).filter(
         UnilevelCommission.user_id == user.id,
-        UnilevelCommission.type.in_(['matching', 'physical_matching'])
+        UnilevelCommission.type.in_(['matching', 'physical_matching', 'matching_monthly_closing'])
     ).all()
     matching_total = sum(c.commission_amount for c in matching_commissions)
     matching_data = [{
@@ -364,10 +271,13 @@ def get_wallet_summary(db: Session = Depends(get_db), user: User = Depends(get_c
         }
     }
 
+    pending_rel_summary = compute_pending_releases_for_user(db, user)
+
     return {
         "available_balance": user.available_balance or 0,
         "bank_balance": user.bank_balance or 0,          # 🟡 Caja Fuerte
         "verified_balance": user.verified_balance or 0,  # 🟢 Banco (requiere KYC + $50)
+        "pending_release_to_vault": round(pending_rel_summary["total_available_to_release"], 2),
         "is_kyc_verified": user.is_kyc_verified or False,
         "purchase_balance": user.purchase_balance or 0,
         "crypto_balance": user.crypto_balance or 0,
@@ -546,91 +456,31 @@ def get_release_status(db: Session = Depends(get_db), current_user: User = Depen
     from backend.database.models.wallet_transfer import WalletTransfer
     today = datetime.now()
     day = today.day
-    
-    active_window = None
-    available_to_release = 0.0
-    source_name = ""
-    cutoff = None
-    
-    # 1. Determine Window
-    if day == 11:
-        active_window = "matrix"
-        source_name = "Ganancias de Matrices y Viajes"
-        cutoff = datetime(today.year, today.month, 11, 0, 1, 0)
-    elif day == 21:
-        active_window = "millionaire"
-        source_name = "Bono Binario Millonario"
-        cutoff = datetime(today.year, today.month, 21, 0, 1, 0)
-    elif day == 1:
-        active_window = "general"
-        source_name = "Ganancias Generales y Unilevel"
-        cutoff = datetime(today.year, today.month, 1, 0, 1, 0)
-        
-    # 2. Calculate Available to Release
-    if active_window:
-        total_earned_source = 0.0
-        already_released = 0.0
-        
-        if active_window == "matrix":
-            total_earned_source = db.query(func.sum(MatrixCommission.amount))\
-                .filter(MatrixCommission.user_id == current_user.id, MatrixCommission.created_at <= cutoff).scalar() or 0.0
-            already_released = current_user.released_matrix or 0.0
-                
-        elif active_window == "millionaire":
-            total_earned_source = db.query(func.sum(BinaryCommission.commission_amount))\
-                .filter(BinaryCommission.user_id == current_user.id, 
-                        BinaryCommission.type == 'millionaire_level_bonus',
-                        BinaryCommission.created_at <= cutoff).scalar() or 0.0
-            already_released = current_user.released_millionaire or 0.0
-                        
-        elif active_window == "general":
-            # Binary Normal
-            bin_gen = db.query(func.sum(BinaryCommission.commission_amount))\
-                .filter(BinaryCommission.user_id == current_user.id, 
-                        BinaryCommission.type != 'millionaire_level_bonus',
-                        BinaryCommission.created_at <= cutoff).scalar() or 0.0
-            # Binary Global
-            bin_global = db.query(func.sum(BinaryGlobalCommission.commission_amount))\
-                .filter(BinaryGlobalCommission.user_id == current_user.id,
-                        BinaryGlobalCommission.paid_at <= cutoff).scalar() or 0.0
-            # Unilevel
-            uni_gen = db.query(func.sum(UnilevelCommission.commission_amount))\
-                .filter(UnilevelCommission.user_id == current_user.id,
-                        UnilevelCommission.created_at <= cutoff).scalar() or 0.0
-            # Sponsorship
-            spon_gen = db.query(func.sum(SponsorshipCommission.commission_amount))\
-                .filter(SponsorshipCommission.sponsor_id == current_user.id,
-                        SponsorshipCommission.created_at <= cutoff).scalar() or 0.0
-            # Global Pool
-            pool_gen = db.query(func.sum(GlobalPoolPayout.amount))\
-                .filter(GlobalPoolPayout.user_id == current_user.id,
-                        GlobalPoolPayout.created_at <= cutoff).scalar() or 0.0
-            # Ranks
-            rank_gen = sum(qr.rank.reward_amount for qr in db.query(UserQualifiedRank)
-                           .filter(UserQualifiedRank.user_id == current_user.id, UserQualifiedRank.achieved_at <= cutoff).all() 
-                           if qr.rank and qr.rank.reward_amount)
-            
-            total_earned_source = bin_gen + bin_global + uni_gen + spon_gen + pool_gen + rank_gen
-            already_released = current_user.released_general or 0.0
 
-        # Delta
-        available_to_release = total_earned_source - already_released
-        if available_to_release < 0: available_to_release = 0
-        
-        # Security cap: Cannot release more than global wallet balance
-        available_to_release = min(available_to_release, current_user.available_balance or 0.0)
-        
-        if available_to_release > 0:
-            msg = f"Hoy es día {day}. Puedes LIBERAR {source_name}."
-        else:
-            msg = f"Hoy es día {day}. No tienes nuevas ganancias de {source_name} para liberar."
-            
+    rel = compute_pending_releases_for_user(db, current_user, now=today)
+    active_window = rel["active_window"]
+    available_to_release = rel["total_available_to_release"]
+
+    window_labels = {
+        "matrix": "Ganancias de Matrices y Viajes",
+        "millionaire": "Bono Binario Millonario",
+        "general": "Ganancias Generales y Unilevel",
+        "multi": "Ganancias Pendientes de Cortes Anteriores",
+    }
+
+    if available_to_release > 0:
+        source_name = window_labels.get(active_window, "Ganancias")
+        msg = f"Hoy es día {day}. Puedes LIBERAR {source_name}."
+    elif day in (1, 11, 21):
+        source_name = window_labels.get(active_window, "Ganancias")
+        msg = f"Hoy es día {day}. No tienes nuevas ganancias de {source_name} para liberar."
     else:
-        # Check when is next
-        if day < 11: next_date = 11
-        elif day < 21: next_date = 21
-        else: next_date = "1 del próximo mes"
-        
+        if day < 11:
+            next_date = 11
+        elif day < 21:
+            next_date = 21
+        else:
+            next_date = "1 del próximo mes"
         msg = f"Liberación de fondos cerrada. Próxima fecha: día {next_date} a las 00:01."
 
     # Fetch bank details if verified
@@ -698,39 +548,35 @@ def release_funds(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    from fastapi import HTTPException
+    if not data.confirm:
+        raise HTTPException(status_code=400, detail="Debes confirmar la liberación de fondos.")
+
     current_user = db.query(User).filter(User.id == current_user.id).with_for_update().first()
-    
+    if not current_user:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+
     # KYC Check
     if not current_user.is_kyc_verified:
         raise HTTPException(
-            status_code=400, 
+            status_code=400,
             detail="Debes verificar tu identidad (KYC) antes de liberar fondos. Sube tus documentos en 'Mi Perfil'."
         )
 
-    status = get_release_status(db, current_user)
-    amount = status["available_to_release"]
-    window = status["active_window"]
-    
-    if not window or amount <= 0:
-         raise HTTPException(status_code=400, detail="No hay fondos disponibles para liberar hoy.")
-         
-    try:
-        # Move funds logic
-        current_user.bank_balance = (current_user.bank_balance or 0.0) + amount
-        current_user.available_balance = max(0.0, (current_user.available_balance or 0.0) - amount)
-        
-        if window == "matrix":
-            current_user.released_matrix = (current_user.released_matrix or 0.0) + amount
-        elif window == "millionaire":
-            current_user.released_millionaire = (current_user.released_millionaire or 0.0) + amount
-        elif window == "general":
-            current_user.released_general = (current_user.released_general or 0.0) + amount
-            
-        db.commit()
-        
-        return {"message": f"Se han liberado ${amount:,.2f} a tu Caja Fuerte.", "new_bank_balance": current_user.bank_balance}
+    res = execute_user_release_to_vault(db, current_user)
+    amount = res["released_total"]
 
+    if amount <= 0:
+        raise HTTPException(status_code=400, detail="No hay fondos disponibles para liberar hoy.")
+
+    try:
+        db.commit()
+        db.refresh(current_user)
+        return {
+            "message": f"Se han liberado ${amount:,.2f} a tu Caja Fuerte.",
+            "released_amount": amount,
+            "breakdown": res["breakdown"],
+            "new_bank_balance": current_user.bank_balance,
+        }
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
@@ -742,57 +588,8 @@ def request_withdrawal(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    from fastapi import HTTPException
-    import math
     current_user = db.query(User).filter(User.id == current_user.id).with_for_update().first()
-
-    # 0. Validación de Bloqueo por Intentos Fallidos de Segunda Clave (Máximo 3 intentos / 24 Horas)
-    now_utc = datetime.utcnow()
-    pin_locked_until = getattr(current_user, "pin_locked_until", None)
-    if pin_locked_until and pin_locked_until > now_utc:
-        remaining_seconds = (pin_locked_until - now_utc).total_seconds()
-        remaining_hours = max(1, math.ceil(remaining_seconds / 3600))
-        remaining_mins = max(1, math.ceil(remaining_seconds / 60))
-        time_msg = f"{remaining_hours} hora(s)" if remaining_hours > 1 else f"{remaining_mins} minuto(s)"
-        raise HTTPException(
-            status_code=403,
-            detail=f"Seguridad Activada: Tu función de retiros ha sido bloqueada temporalmente por registrar 3 intentos fallidos con tu Segunda Clave. Podrás intentar nuevamente en {time_msg}."
-        )
-
-    # Si el tiempo de bloqueo ya expiró, restablecer contador de intentos
-    if pin_locked_until and pin_locked_until <= now_utc:
-        current_user.pin_failed_attempts = 0
-        current_user.pin_locked_until = None
-        db.commit()
-
-    from backend.routers.auth import pwd_context
-    if not current_user.transaction_pin:
-        raise HTTPException(status_code=400, detail="Debes configurar tu Segunda Clave de Retiros (PIN) en la sección de Seguridad antes de retirar.")
-    if not data.pin or not data.pin.strip():
-        raise HTTPException(status_code=400, detail="La Segunda Clave de Retiros es requerida para validar la transacción.")
-    if not pwd_context.verify(data.pin.strip(), current_user.transaction_pin):
-        failed_count = (getattr(current_user, "pin_failed_attempts", 0) or 0) + 1
-        current_user.pin_failed_attempts = failed_count
-        if failed_count >= 3:
-            current_user.pin_locked_until = now_utc + timedelta(hours=24)
-            db.commit()
-            raise HTTPException(
-                status_code=403,
-                detail="Has superado el límite de 3 intentos fallidos con tu Segunda Clave. Por seguridad de tu cuenta, los retiros han sido bloqueados temporalmente por 24 horas."
-            )
-        else:
-            attempts_left = 3 - failed_count
-            db.commit()
-            raise HTTPException(
-                status_code=401,
-                detail=f"Segunda Clave incorrecta. Te queda(n) {attempts_left} intento(s) antes de que la función de retiros sea bloqueada por 24 horas."
-            )
-
-    # Si la clave fue correcta, reiniciar contador de fallos
-    if getattr(current_user, "pin_failed_attempts", 0):
-        current_user.pin_failed_attempts = 0
-        current_user.pin_locked_until = None
-        db.commit()
+    verify_transaction_pin(db, current_user, data.pin, action_label="el retiro a banco personal")
 
     # 0. Date Validation
     today = datetime.now()
@@ -928,53 +725,14 @@ def pay_order(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    from fastapi import HTTPException
-    from backend.routers.auth import pwd_context
     from backend.database.models.order import Order
     from backend.database.models.payment_transaction import PaymentTransaction
     from backend.mlm.services.payment_service import process_successful_payment
 
-    import math
     current_user = db.query(User).filter(User.id == current_user.id).with_for_update().first()
+    verify_transaction_pin(db, current_user, payload.pin, action_label="el pago de tu orden")
 
-    # 1. Verify PIN with 3-attempt 24h lockout
-    now_utc = datetime.utcnow()
-    pin_locked_until = getattr(current_user, "pin_locked_until", None)
-    if pin_locked_until and pin_locked_until > now_utc:
-        remaining_seconds = (pin_locked_until - now_utc).total_seconds()
-        remaining_hours = max(1, math.ceil(remaining_seconds / 3600))
-        raise HTTPException(
-            status_code=403,
-            detail=f"Seguridad Activada: Las transacciones con Segunda Clave están bloqueadas por 3 intentos fallidos. Intenta nuevamente en {remaining_hours} hora(s)."
-        )
-    if pin_locked_until and pin_locked_until <= now_utc:
-        current_user.pin_failed_attempts = 0
-        current_user.pin_locked_until = None
-        db.commit()
-
-    if not current_user.transaction_pin:
-        raise HTTPException(status_code=400, detail="No tienes configurada tu Segunda Clave (PIN de Transacciones).")
-    
-    if not payload.pin or not pwd_context.verify(payload.pin.strip(), current_user.transaction_pin):
-        failed_count = (getattr(current_user, "pin_failed_attempts", 0) or 0) + 1
-        current_user.pin_failed_attempts = failed_count
-        if failed_count >= 3:
-            current_user.pin_locked_until = now_utc + timedelta(hours=24)
-            db.commit()
-            raise HTTPException(
-                status_code=403,
-                detail="Has superado el límite de 3 intentos fallidos con tu Segunda Clave. Por seguridad, las transacciones han sido bloqueadas por 24 horas."
-            )
-        attempts_left = 3 - failed_count
-        db.commit()
-        raise HTTPException(status_code=400, detail=f"Segunda Clave (PIN de transacciones) incorrecta. Te queda(n) {attempts_left} intento(s).")
-
-    if getattr(current_user, "pin_failed_attempts", 0):
-        current_user.pin_failed_attempts = 0
-        current_user.pin_locked_until = None
-        db.commit()
-
-    # 2. Get Order
+    # 2. Get Order (under FOR UPDATE lock)
     order = db.query(Order).filter(Order.id == payload.orderId).with_for_update().first()
     if not order:
         raise HTTPException(status_code=404, detail="Pedido no encontrado.")

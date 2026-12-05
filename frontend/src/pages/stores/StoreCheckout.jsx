@@ -14,6 +14,7 @@ const StoreCheckout = () => {
     const [loading, setLoading] = useState(false);
     const [step, setStep] = useState(1); // 1: Confirm, 2: Success
     const [paymentMode, setPaymentMode] = useState('');
+    const [transactionPin, setTransactionPin] = useState('');
 
     useEffect(() => {
         const savedCart = sessionStorage.getItem(`cart_${slug}`);
@@ -24,15 +25,24 @@ const StoreCheckout = () => {
     }, [slug, navigate]);
 
     const handleCreateOrder = async (mode) => {
+        if ((mode === 'escrow' || mode === 'loyalty_bag') && !transactionPin.trim()) {
+            alert('Por favor ingresa tu Segunda Clave (PIN de Transacciones).');
+            return;
+        }
         setLoading(true);
         try {
             const items = cart.map(i => ({ product_id: i.product_id, quantity: i.quantity }));
-            const res = await api.post(`/api/stores/${slug}/checkout`, { 
+            const payload = {
                 items,
-                payment_mode: mode 
-            });
+                payment_mode: mode,
+            };
+            if (mode === 'escrow' || mode === 'loyalty_bag') {
+                payload.pin = transactionPin.trim();
+            }
+            const res = await api.post(`/api/stores/${slug}/checkout`, payload);
             setPaymentMode(mode);
             setOrderInfo(res.data);
+            setTransactionPin('');
             setStep(2);
             sessionStorage.removeItem(`cart_${slug}`);
         } catch (error) {
@@ -49,7 +59,8 @@ const StoreCheckout = () => {
     const finalTotal = cartTotal + shippingCost;
     const finalTotalUSD = finalTotal / 4500.0;
     
-    const hasEnoughBalance = user.available_balance >= finalTotalUSD;
+    const usableBalance = (user.purchase_balance || 0) + (user.verified_balance || 0) + (user.available_balance || 0);
+    const hasEnoughBalance = usableBalance >= finalTotalUSD;
 
     return (
         <div className="min-h-screen bg-gray-50 pt-24 pb-12 px-4">
@@ -102,9 +113,22 @@ const StoreCheckout = () => {
                                 <div className="bg-green-50 border border-green-200 rounded-xl p-6 mb-6 text-center">
                                     <p className="text-green-800 font-bold mb-2">¡Tienes saldo TEI suficiente!</p>
                                     <p className="text-sm text-green-700 mb-4">Tu compra estará 100% asegurada en Custodia TEI hasta que recibas el producto.</p>
+                                    <div className="max-w-xs mx-auto mb-4 text-left">
+                                        <label className="block text-xs font-bold text-green-900 mb-1 text-center">
+                                            Segunda Clave (PIN de Transacciones)
+                                        </label>
+                                        <input
+                                            type="password"
+                                            value={transactionPin}
+                                            onChange={(e) => setTransactionPin(e.target.value)}
+                                            placeholder="Ingresa tu Segunda Clave"
+                                            disabled={loading}
+                                            className="w-full px-4 py-2.5 border border-green-300 rounded-xl text-center tracking-widest focus:outline-none focus:ring-2 focus:ring-green-600"
+                                        />
+                                    </div>
                                     <button 
                                         onClick={() => handleCreateOrder('escrow')}
-                                        disabled={loading || cart.length === 0}
+                                        disabled={loading || cart.length === 0 || !transactionPin.trim()}
                                         className="w-full py-4 bg-green-600 text-white font-bold text-xl rounded-xl hover:bg-green-700 transition-colors disabled:opacity-50"
                                     >
                                         {loading ? 'Procesando...' : 'Pagar Seguro con Billetera TEI'}

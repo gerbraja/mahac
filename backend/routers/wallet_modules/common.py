@@ -1,5 +1,6 @@
 import os
 import hmac
+from datetime import datetime
 from typing import Optional
 from fastapi import Depends, HTTPException, Request
 from sqlalchemy import func
@@ -7,6 +8,13 @@ from sqlalchemy.orm import Session
 from backend.utils.auth import get_current_user_optional, require_superadmin
 from backend.database.models.user import User
 from backend.database.models.withholding import WithholdingTaxConfig, WithholdingRecord
+from backend.database.models.qualified_rank import UserQualifiedRank
+from backend.database.models.global_pool import GlobalPoolPayout
+from backend.database.models.sponsorship import SponsorshipCommission
+from backend.database.models.binary import BinaryCommission
+from backend.database.models.unilevel import UnilevelCommission
+from backend.database.models.binary_global import BinaryGlobalCommission
+from backend.database.models.matrix import MatrixCommission
 
 
 BANK_TRANSFER_MINIMUM_USD = 11.0  # Mínimo para transferir al Banco y retirar a Banco Personal ($49,500 COP)
@@ -151,3 +159,187 @@ def _find_target_user_by_identifier(db: Session, raw_query: str):
     if not target:
         target = db.query(User).filter(func.lower(User.email) == q.lower()).first()
     return target
+
+
+def compute_pending_releases_for_user(
+    db: Session,
+    user: User,
+    now: Optional[datetime] = None,
+) -> dict:
+    """
+    Pure read-only calculation of pending commission releases into Caja Fuerte (bank_balance).
+    Evaluates monthly cutoffs (days 01, 11, 21 at 00:01) sequentially against available_balance
+    and excludes non-fiat crypto_bonus rows from general release totals.
+    """
+    ref_now = now or datetime.now()
+    year, month, day = ref_now.year, ref_now.month, ref_now.day
+    remaining_avail = max(0.0, float(user.available_balance or 0.0))
+
+    pending_matrix = 0.0
+    cutoff_matrix = datetime(year, month, 11, 0, 1, 0)
+    if ref_now >= cutoff_matrix:
+        matrix_total = (
+            db.query(func.sum(MatrixCommission.amount))
+            .filter(
+                MatrixCommission.user_id == user.id,
+                MatrixCommission.created_at <= cutoff_matrix,
+            )
+            .scalar()
+            or 0.0
+        )
+        raw_matrix = max(0.0, float(matrix_total) - float(user.released_matrix or 0.0))
+        pending_matrix = round(min(raw_matrix, remaining_avail), 4)
+        remaining_avail = max(0.0, round(remaining_avail - pending_matrix, 4))
+
+    pending_millionaire = 0.0
+    cutoff_millionaire = datetime(year, month, 21, 0, 1, 0)
+    if ref_now >= cutoff_millionaire:
+        millionaire_total = (
+            db.query(func.sum(BinaryCommission.commission_amount))
+            .filter(
+                BinaryCommission.user_id == user.id,
+                BinaryCommission.type == "millionaire_level_bonus",
+                BinaryCommission.created_at <= cutoff_millionaire,
+            )
+            .scalar()
+            or 0.0
+        )
+        raw_millionaire = max(0.0, float(millionaire_total) - float(user.released_millionaire or 0.0))
+        pending_millionaire = round(min(raw_millionaire, remaining_avail), 4)
+        remaining_avail = max(0.0, round(remaining_avail - pending_millionaire, 4))
+
+    pending_general = 0.0
+    cutoff_general = datetime(year, month, 1, 0, 1, 0)
+    if ref_now >= cutoff_general:
+        bin_gen = (
+            db.query(func.sum(BinaryCommission.commission_amount))
+            .filter(
+                BinaryCommission.user_id == user.id,
+                func.coalesce(BinaryCommission.type, "") != "millionaire_level_bonus",
+                BinaryCommission.created_at <= cutoff_general,
+            )
+            .scalar()
+            or 0.0
+        )
+        bin_global = (
+            db.query(func.sum(BinaryGlobalCommission.commission_amount))
+            .filter(
+                BinaryGlobalCommission.user_id == user.id,
+                BinaryGlobalCommission.paid_at <= cutoff_general,
+            )
+            .scalar()
+            or 0.0
+        )
+        uni_gen = (
+            db.query(func.sum(UnilevelCommission.commission_amount))
+            .filter(
+                UnilevelCommission.user_id == user.id,
+                func.coalesce(UnilevelCommission.type, "") != "crypto_bonus",
+                UnilevelCommission.created_at <= cutoff_general,
+            )
+            .scalar()
+            or 0.0
+        )
+        spon_gen = (
+            db.query(func.sum(SponsorshipCommission.commission_amount))
+            .filter(
+                SponsorshipCommission.sponsor_id == user.id,
+                SponsorshipCommission.created_at <= cutoff_general,
+            )
+            .scalar()
+            or 0.0
+        )
+        pool_gen = (
+            db.query(func.sum(GlobalPoolPayout.amount))
+            .filter(
+                GlobalPoolPayout.user_id == user.id,
+                GlobalPoolPayout.created_at <= cutoff_general,
+            )
+            .scalar()
+            or 0.0
+        )
+        rank_gen = sum(
+            qr.rank.reward_amount
+            for qr in db.query(UserQualifiedRank)
+            .filter(
+                UserQualifiedRank.user_id == user.id,
+                UserQualifiedRank.achieved_at <= cutoff_general,
+            )
+            .all()
+            if qr.rank and qr.rank.reward_amount
+        )
+        total_general = float(bin_gen) + float(bin_global) + float(uni_gen) + float(spon_gen) + float(pool_gen) + float(rank_gen)
+        raw_general = max(0.0, total_general - float(user.released_general or 0.0))
+        pending_general = round(min(raw_general, remaining_avail), 4)
+
+    total_available_to_release = round(pending_matrix + pending_millionaire + pending_general, 4)
+    positive_windows = [
+        w
+        for w, amt in (
+            ("matrix", pending_matrix),
+            ("millionaire", pending_millionaire),
+            ("general", pending_general),
+        )
+        if amt > 0
+    ]
+    if len(positive_windows) == 1:
+        active_window = positive_windows[0]
+    elif len(positive_windows) > 1:
+        active_window = "multi"
+    else:
+        active_window = "matrix" if day == 11 else "millionaire" if day == 21 else "general" if day == 1 else None
+
+    return {
+        "pending_matrix": pending_matrix,
+        "pending_millionaire": pending_millionaire,
+        "pending_general": pending_general,
+        "total_available_to_release": total_available_to_release,
+        "active_window": active_window,
+        "day": day,
+        "now": ref_now,
+    }
+
+
+def execute_user_release_to_vault(
+    db: Session,
+    user: User,
+    now: Optional[datetime] = None,
+    auto_transfer_to_bank: bool = False,
+) -> dict:
+    """
+    Atomically move eligible released commissions from available_balance into bank_balance
+    (and optionally into verified_balance with withholding taxes). Caller must hold FOR UPDATE lock
+    on `user` and manage transaction commit/rollback.
+    """
+    rel = compute_pending_releases_for_user(db, user, now=now)
+    pending_matrix = rel["pending_matrix"]
+    pending_millionaire = rel["pending_millionaire"]
+    pending_general = rel["pending_general"]
+    released_total = rel["total_available_to_release"]
+
+    if released_total > 0:
+        user.bank_balance = round((user.bank_balance or 0.0) + released_total, 4)
+        user.available_balance = max(0.0, round((user.available_balance or 0.0) - released_total, 4))
+        user.released_matrix = round((user.released_matrix or 0.0) + pending_matrix, 4)
+        user.released_millionaire = round((user.released_millionaire or 0.0) + pending_millionaire, 4)
+        user.released_general = round((user.released_general or 0.0) + pending_general, 4)
+
+    auto_transferred = False
+    net_transferred = 0.0
+    if auto_transfer_to_bank and user.is_kyc_verified and round(user.bank_balance or 0.0, 2) >= BANK_TRANSFER_MINIMUM_USD:
+        gross = round(user.bank_balance or 0.0, 4)
+        net_transferred = _apply_withholding(db, user, gross, "vault_to_bank", rel["now"].year)
+        user.bank_balance = 0.0
+        user.verified_balance = round((user.verified_balance or 0.0) + net_transferred, 4)
+        auto_transferred = True
+
+    return {
+        "released_total": released_total,
+        "breakdown": {
+            "matrix": pending_matrix,
+            "millionaire": pending_millionaire,
+            "general": pending_general,
+        },
+        "auto_transferred": auto_transferred,
+        "net_transferred": net_transferred,
+    }

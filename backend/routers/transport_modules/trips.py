@@ -16,6 +16,7 @@ from backend.schemas.transport import (
     PassengerRejectOfferRequest,
 )
 from backend.utils.auth import get_current_user_object as get_current_user
+from backend.utils.concurrency import lock_users_ordered
 from backend.routers.transport_modules.common import _get_commission_rate, get_firebase_db, logger
 
 router = APIRouter()
@@ -583,7 +584,7 @@ def passenger_reject_offer(payload: PassengerRejectOfferRequest, db: Session = D
 @router.post("/trip/{trip_id}/start", status_code=status.HTTP_200_OK)
 def start_trip(trip_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     """ Driver starts the trip (passenger on board) """
-    trip = db.query(Trip).filter(Trip.id == trip_id).first()
+    trip = db.query(Trip).filter(Trip.id == trip_id).with_for_update().first()
     if not trip:
         raise HTTPException(status_code=404, detail="Trip not found.")
         
@@ -630,9 +631,10 @@ def finish_trip(trip_id: int, db: Session = Depends(get_db), current_user: User 
     trip.driver_earnings = driver_net_earnings
     trip.status = TripStatus.COMPLETED
     trip.completed_at = datetime.utcnow()
-    
-    driver = db.query(User).filter(User.id == trip.driver_id).with_for_update().first()
-    passenger = db.query(User).filter(User.id == trip.passenger_id).first()
+
+    locked_users = lock_users_ordered(db, [trip.driver_id, trip.passenger_id])
+    driver = locked_users.get(trip.driver_id)
+    passenger = locked_users.get(trip.passenger_id)
     EXCHANGE_RATE = 4500.0
     
     settlement = {}
@@ -657,7 +659,7 @@ def finish_trip(trip_id: int, db: Session = Depends(get_db), current_user: User 
     except Exception as mlm_err:
         logger.warning(f"[TRANSPORT MLM ERROR] En viaje {trip.id}: {mlm_err}")
 
-    if is_digital:
+    if is_digital and driver:
         # Acreditación de Ganancia Neta a la Billetera del Conductor (tanto Banco TEI como Bolsa Fidelización TEI son efectivo disponible para el taxista/conductor)
         prev_driver_usd = driver.available_balance or 0.0
         prev_driver_cop = round(prev_driver_usd * EXCHANGE_RATE)

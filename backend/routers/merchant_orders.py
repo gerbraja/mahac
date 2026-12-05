@@ -13,6 +13,7 @@ from backend.database.models.merchant import Merchant
 from backend.database.models.merchant_order import MerchantOrder, MerchantOrderStatus
 from backend.database.models.user import User
 from backend.utils.auth import get_current_user, get_current_user_optional
+from backend.utils.concurrency import lock_users_ordered
 from backend.routers.merchants import get_current_merchant
 
 logger = logging.getLogger(__name__)
@@ -47,7 +48,7 @@ def ship_order(order_id: int, data: ShipOrderRequest, db: Session = Depends(get_
     order = db.query(MerchantOrder).filter(
         MerchantOrder.id == order_id,
         MerchantOrder.merchant_id == merchant.id
-    ).first()
+    ).with_for_update().first()
     
     if not order:
         raise HTTPException(status_code=404, detail="Pedido no encontrado.")
@@ -66,7 +67,7 @@ def receive_order(order_id: int, db: Session = Depends(get_db), current_user: Us
     order = db.query(MerchantOrder).filter(
         MerchantOrder.id == order_id,
         MerchantOrder.user_id == current_user.id
-    ).first()
+    ).with_for_update().first()
     
     if not order:
         raise HTTPException(status_code=404, detail="Pedido no encontrado.")
@@ -92,7 +93,7 @@ def rate_order(order_id: int, data: RateMerchantRequest, db: Session = Depends(g
     order = db.query(MerchantOrder).filter(
         MerchantOrder.id == order_id,
         MerchantOrder.user_id == current_user.id
-    ).first()
+    ).with_for_update().first()
     
     if not order:
         raise HTTPException(status_code=404, detail="Pedido no encontrado.")
@@ -100,7 +101,7 @@ def rate_order(order_id: int, data: RateMerchantRequest, db: Session = Depends(g
     if order.status != MerchantOrderStatus.delivered_pending_rating:
         raise HTTPException(status_code=400, detail="El pedido no está pendiente de calificación.")
         
-    merchant = order.merchant
+    merchant = db.query(Merchant).filter(Merchant.id == order.merchant_id).with_for_update().first()
     
     order.rating_reason = data.reason
     
@@ -156,16 +157,23 @@ def cron_release_escrow(
     if not is_admin and not has_valid_cron_secret:
         raise HTTPException(status_code=403, detail="Not authorized to run escrow release cron")
 
-    orders_to_release = db.query(MerchantOrder).filter(
-        MerchantOrder.status == MerchantOrderStatus.delivered_pending_release,
-        MerchantOrder.release_at <= datetime.utcnow()
-    ).with_for_update().all()
+    orders_to_release = (
+        db.query(MerchantOrder)
+        .filter(
+            MerchantOrder.status == MerchantOrderStatus.delivered_pending_release,
+            MerchantOrder.release_at <= datetime.utcnow(),
+        )
+        .order_by(MerchantOrder.id.asc())
+        .with_for_update()
+        .all()
+    )
     
     released_count = 0
     
     for order in orders_to_release:
-        if order.payment_mode == "escrow":
-            merchant_user = db.query(User).filter(User.id == order.merchant.user_id).with_for_update().first()
+        if order.payment_mode in ("escrow", "loyalty_bag") and order.merchant and order.merchant.user_id:
+            locked_users = lock_users_ordered(db, [order.user_id, order.merchant.user_id])
+            merchant_user = locked_users.get(order.merchant.user_id)
             if merchant_user:
                 EXCHANGE_RATE = 4500.0
                 total_cop = order.total_amount_cop + order.shipping_cost_cop
@@ -173,7 +181,7 @@ def cron_release_escrow(
                 merchant_share_cop = total_cop - commission_cop
                 merchant_share_usd = merchant_share_cop / EXCHANGE_RATE
                 
-                merchant_user.available_balance = (merchant_user.available_balance or 0.0) + merchant_share_usd
+                merchant_user.available_balance = round((merchant_user.available_balance or 0.0) + merchant_share_usd, 4)
                 
                 from backend.database.models.wallet import WalletHistory
                 db.add(WalletHistory(

@@ -10,6 +10,7 @@ from backend.database.models.merchant_product import MerchantProduct
 from backend.database.models.merchant_order import MerchantOrder, MerchantOrderItem, MerchantOrderStatus
 from backend.database.models.user import User
 from backend.utils.auth import get_current_user
+from backend.utils.concurrency import lock_users_ordered, verify_transaction_pin
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +85,7 @@ class CheckoutItem(BaseModel):
 class StoreCheckoutRequest(BaseModel):
     items: List[CheckoutItem] = Field(..., min_items=1, max_items=100)
     payment_mode: str = "direct_cod" # "escrow", "loyalty_bag", or "direct_cod"
+    pin: Optional[str] = None
 
 @router.post("/{store_slug}/checkout")
 def store_checkout(store_slug: str, data: StoreCheckoutRequest, db: Session = Depends(get_db), current_user = Depends(get_current_user)):
@@ -103,20 +105,37 @@ def store_checkout(store_slug: str, data: StoreCheckoutRequest, db: Session = De
     if not data.items:
         raise HTTPException(status_code=400, detail="El carrito está vacío.")
 
-    current_user = db.query(User).filter(User.id == current_user.id).with_for_update().first()
-    if not current_user:
+    user_ids_to_lock = [current_user.id]
+    if data.payment_mode == "direct_cod" and store.user_id:
+        user_ids_to_lock.append(store.user_id)
+
+    locked_users = lock_users_ordered(db, user_ids_to_lock)
+    buyer = locked_users.get(current_user.id)
+    if not buyer:
         raise HTTPException(status_code=401, detail="Usuario no encontrado.")
-        
+
+    if data.payment_mode in ("escrow", "loyalty_bag"):
+        verify_transaction_pin(db, buyer, data.pin, action_label="la compra con saldo TEI")
+
+    product_ids = sorted({item.product_id for item in data.items})
+    locked_products = (
+        db.query(MerchantProduct)
+        .filter(
+            MerchantProduct.id.in_(product_ids),
+            MerchantProduct.merchant_id == store.id,
+            MerchantProduct.active == True,
+        )
+        .order_by(MerchantProduct.id.asc())
+        .with_for_update()
+        .all()
+    )
+    products_by_id = {p.id: p for p in locked_products}
+
     total_amount_cop = 0.0
     order_items = []
     
     for item in data.items:
-        product = db.query(MerchantProduct).filter(
-            MerchantProduct.id == item.product_id,
-            MerchantProduct.merchant_id == store.id,
-            MerchantProduct.active == True
-        ).with_for_update().first()
-        
+        product = products_by_id.get(item.product_id)
         if not product:
             raise HTTPException(status_code=404, detail=f"Producto con ID {item.product_id} no encontrado.")
             
@@ -147,7 +166,7 @@ def store_checkout(store_slug: str, data: StoreCheckoutRequest, db: Session = De
         raise HTTPException(status_code=400, detail="El monto total de la orden es inválido.")
     
     order = MerchantOrder(
-        user_id=current_user.id,
+        user_id=buyer.id,
         merchant_id=store.id,
         total_amount_cop=total_amount_cop,
         shipping_cost_cop=shipping_cost,
@@ -157,9 +176,9 @@ def store_checkout(store_slug: str, data: StoreCheckoutRequest, db: Session = De
 
     if data.payment_mode in ["escrow", "loyalty_bag"]:
         # MODO B: Comprador paga el 100% con saldo TEI o Bolsa de Fidelización TEI (Escrow)
-        loyalty_bal = float(current_user.purchase_balance or 0.0)
-        verified_bal = float(current_user.verified_balance or 0.0)
-        avail_bal = float(current_user.available_balance or 0.0)
+        loyalty_bal = float(buyer.purchase_balance or 0.0)
+        verified_bal = float(buyer.verified_balance or 0.0)
+        avail_bal = float(buyer.available_balance or 0.0)
 
         if data.payment_mode == "loyalty_bag":
             if loyalty_bal < total_usd:
@@ -167,7 +186,7 @@ def store_checkout(store_slug: str, data: StoreCheckoutRequest, db: Session = De
                     status_code=402,
                     detail=f"Saldo insuficiente en Bolsa de Fidelización TEI. Requieres ${total_cop:,.0f} COP (${total_usd:.2f} USD) y tienes ${loyalty_bal*EXCHANGE_RATE:,.0f} COP (${loyalty_bal:.2f} USD)."
                 )
-            current_user.purchase_balance = round(loyalty_bal - total_usd, 4)
+            buyer.purchase_balance = round(loyalty_bal - total_usd, 4)
         else:
             total_usable = loyalty_bal + verified_bal + avail_bal
             if total_usable < total_usd:
@@ -178,25 +197,25 @@ def store_checkout(store_slug: str, data: StoreCheckoutRequest, db: Session = De
             # Descontar priorizando Bolsa Fidelización -> Banco TEI -> Disponible
             rem = total_usd
             if loyalty_bal >= rem:
-                current_user.purchase_balance = round(loyalty_bal - rem, 4)
+                buyer.purchase_balance = round(loyalty_bal - rem, 4)
                 rem = 0.0
             else:
                 rem = round(rem - loyalty_bal, 4)
-                current_user.purchase_balance = 0.0
+                buyer.purchase_balance = 0.0
                 if verified_bal >= rem:
-                    current_user.verified_balance = round(verified_bal - rem, 4)
+                    buyer.verified_balance = round(verified_bal - rem, 4)
                     rem = 0.0
                 else:
                     rem = round(rem - verified_bal, 4)
-                    current_user.verified_balance = 0.0
-                    current_user.available_balance = max(0.0, round(avail_bal - rem, 4))
+                    buyer.verified_balance = 0.0
+                    buyer.available_balance = max(0.0, round(avail_bal - rem, 4))
 
         order.status = MerchantOrderStatus.escrow_funded
         
         # Log del descuento al comprador
         from backend.database.models.wallet import WalletHistory
         db.add(WalletHistory(
-            user_id=current_user.id,
+            user_id=buyer.id,
             amount=-total_usd,
             transaction_type="purchase",
             description=f"Compra en Tienda Aliada {store.name} ({'Bolsa Fidelización TEI' if data.payment_mode == 'loyalty_bag' else 'Custodia TEI'})",
@@ -205,17 +224,20 @@ def store_checkout(store_slug: str, data: StoreCheckoutRequest, db: Session = De
         
     else:
         # MODO A: Contra Entrega (Acuerdo Directo). TEI descuenta comisión al vendedor.
-        store_user = db.query(User).filter(User.id == store.user_id).with_for_update().first() if store.user_id else None
-        if not store_user or store_user.available_balance < commission_usd:
-            # Suspend the store because they can't pay the commission
-            store.status = MerchantStatus.inactive
-            db.commit()
+        store_user = locked_users.get(store.user_id) if store.user_id else None
+        if not store_user or (store_user.available_balance or 0.0) < commission_usd:
+            # Revert stock decrements before suspending merchant store
+            db.rollback()
+            merchant_row = db.query(Merchant).filter(Merchant.id == store.id).with_for_update().first()
+            if merchant_row:
+                merchant_row.status = MerchantStatus.inactive
+                db.commit()
             raise HTTPException(
                 status_code=400,
                 detail="El comercio aliado no puede procesar esta orden en este momento (Suspensión de cuenta)."
             )
             
-        store_user.available_balance -= commission_usd
+        store_user.available_balance = round((store_user.available_balance or 0.0) - commission_usd, 4)
         order.status = MerchantOrderStatus.direct_cod_created
         order.pending_cash_amount_cop = total_cop
         
@@ -230,14 +252,14 @@ def store_checkout(store_slug: str, data: StoreCheckoutRequest, db: Session = De
         ))
 
     db.add(order)
-    db.commit()
-    db.refresh(order)
+    db.flush()
     
     for oi in order_items:
         oi.order_id = order.id
         db.add(oi)
         
     db.commit()
+    db.refresh(order)
     
     msg = "Pedido pagado exitosamente con Bolsa de Fidelización TEI / Custodia TEI." if data.payment_mode in ["escrow", "loyalty_bag"] else "Orden generada. Contacta al vendedor para acordar la garantía de envío."
     return {

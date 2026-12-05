@@ -18,6 +18,7 @@ from backend.routers.wallet_modules.common import (
     _apply_withholding,
     _require_superadmin_debug_key,
     _verify_cron_or_admin,
+    execute_user_release_to_vault,
 )
 
 router = APIRouter()
@@ -412,102 +413,48 @@ def run_product_migration(db: Session = Depends(get_db), current_user=Depends(ge
 @router.post("/cron/process-releases")
 def cron_process_releases(db: Session = Depends(get_db), _auth: bool = Depends(_verify_cron_or_admin)):
     """
-    Cron job para ejecutarse periódicamente (programado para los días 11, 21 y 01 a las 00:01).
-    Procesa todas las comisiones pendientes y las transfiere a Caja Fuerte si es día 11, 21 o 01.
-    Si el usuario tiene KYC y supera el mínimo, transfiere automáticamente de Caja Fuerte a Banco (cobrando impuestos).
+    Cron job periódico e idempotente para liberar comisiones pendientes a Caja Fuerte (cortes 01, 11 y 21)
+    y transferir automáticamente a Banco cuando el usuario tiene KYC y supera el mínimo ($11 USD).
+    Bloquea cada usuario en orden ascendente de ID y confirma transacciones atómicas por usuario.
     """
     today = datetime.now()
-    day = today.day
-    
-    if day not in [11, 21, 1]:
-        return {"message": f"Hoy es día {day}. No es fecha de corte (11, 21, 01). No hay acción requerida."}
-        
-    active_window = "matrix" if day == 11 else "millionaire" if day == 21 else "general"
-    cutoff = datetime(today.year, today.month, day, 0, 1, 0)
-    
-    users = db.query(User).all()
+    user_ids = [r[0] for r in db.query(User.id).order_by(User.id.asc()).all()]
+
     processed_count = 0
     auto_transferred = 0
-    
-    for current_user in users:
-        # 1. Liberar a Caja Fuerte
-        total_earned_source = 0.0
-        already_released = 0.0
-        
-        if active_window == "matrix":
-            total_earned_source = db.query(func.sum(MatrixCommission.amount))\
-                .filter(MatrixCommission.user_id == current_user.id, MatrixCommission.created_at <= cutoff).scalar() or 0.0
-            already_released = current_user.released_matrix or 0.0
-                
-        elif active_window == "millionaire":
-            total_earned_source = db.query(func.sum(BinaryCommission.commission_amount))\
-                .filter(BinaryCommission.user_id == current_user.id, 
-                        BinaryCommission.type == 'millionaire_level_bonus',
-                        BinaryCommission.created_at <= cutoff).scalar() or 0.0
-            already_released = current_user.released_millionaire or 0.0
-                        
-        elif active_window == "general":
-            bin_gen = db.query(func.sum(BinaryCommission.commission_amount))\
-                .filter(BinaryCommission.user_id == current_user.id, 
-                        BinaryCommission.type != 'millionaire_level_bonus',
-                        BinaryCommission.created_at <= cutoff).scalar() or 0.0
-            bin_global = db.query(func.sum(BinaryGlobalCommission.commission_amount))\
-                .filter(BinaryGlobalCommission.user_id == current_user.id,
-                        BinaryGlobalCommission.paid_at <= cutoff).scalar() or 0.0
-            uni_gen = db.query(func.sum(UnilevelCommission.commission_amount))\
-                .filter(UnilevelCommission.user_id == current_user.id,
-                        UnilevelCommission.created_at <= cutoff).scalar() or 0.0
-            spon_gen = db.query(func.sum(SponsorshipCommission.commission_amount))\
-                .filter(SponsorshipCommission.sponsor_id == current_user.id,
-                        SponsorshipCommission.created_at <= cutoff).scalar() or 0.0
-            pool_gen = db.query(func.sum(GlobalPoolPayout.amount))\
-                .filter(GlobalPoolPayout.user_id == current_user.id,
-                        GlobalPoolPayout.created_at <= cutoff).scalar() or 0.0
-            rank_gen = sum(qr.rank.reward_amount for qr in db.query(UserQualifiedRank)
-                           .filter(UserQualifiedRank.user_id == current_user.id, UserQualifiedRank.achieved_at <= cutoff).all() 
-                           if qr.rank and qr.rank.reward_amount)
-            
-            total_earned_source = bin_gen + bin_global + uni_gen + spon_gen + pool_gen + rank_gen
-            already_released = current_user.released_general or 0.0
+    errors = []
 
-        available_to_release = total_earned_source - already_released
-        if available_to_release < 0: available_to_release = 0
-        
-        available_to_release = min(available_to_release, current_user.available_balance or 0.0)
-        
-        if available_to_release > 0:
-            current_user.bank_balance = round((current_user.bank_balance or 0.0) + available_to_release, 4)
-            current_user.available_balance = max(0.0, round((current_user.available_balance or 0.0) - available_to_release, 4))
-            
-            if active_window == "matrix":
-                current_user.released_matrix = (current_user.released_matrix or 0.0) + available_to_release
-            elif active_window == "millionaire":
-                current_user.released_millionaire = (current_user.released_millionaire or 0.0) + available_to_release
-            elif active_window == "general":
-                current_user.released_general = (current_user.released_general or 0.0) + available_to_release
-            
-            processed_count += 1
+    for uid in user_ids:
+        try:
+            locked_user = db.query(User).filter(User.id == uid).with_for_update().first()
+            if not locked_user:
+                continue
+            res = execute_user_release_to_vault(
+                db,
+                locked_user,
+                now=today,
+                auto_transfer_to_bank=True,
+            )
+            if res["released_total"] > 0 or res["auto_transferred"]:
+                db.commit()
+                if res["released_total"] > 0:
+                    processed_count += 1
+                if res["auto_transferred"]:
+                    auto_transferred += 1
+            else:
+                db.rollback()
+        except Exception as e:
+            db.rollback()
+            errors.append(f"user_{uid}: {e}")
 
-        # 2. Transferir a Banco automáticamente si cumple KYC y monto mínimo ($11 USD)
-        if current_user.is_kyc_verified and round(current_user.bank_balance or 0, 2) >= BANK_TRANSFER_MINIMUM_USD:
-            gross = round(current_user.bank_balance, 4)
-            net_amount = _apply_withholding(db, current_user, gross, 'vault_to_bank', today.year)
-            
-            current_user.bank_balance = 0.0
-            current_user.verified_balance = round((current_user.verified_balance or 0.0) + net_amount, 4)
-            auto_transferred += 1
-
-    try:
-        db.commit()
-    except Exception as e:
-        db.rollback()
-        return {"error": str(e)}
-
-    return {
-        "message": f"Cron ejecutado exitosamente para el día {day} ({active_window}).",
+    response = {
+        "message": f"Cron ejecutado exitosamente para el día {today.day}.",
         "users_released_to_vault": processed_count,
-        "users_auto_transferred_to_bank": auto_transferred
+        "users_auto_transferred_to_bank": auto_transferred,
     }
+    if errors:
+        response["errors"] = errors
+    return response
 
 
 @router.post("/cron/cleanup-history")

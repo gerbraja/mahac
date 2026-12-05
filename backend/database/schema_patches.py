@@ -12,6 +12,8 @@ from backend.database.models.global_pool import (  # noqa: F401
 )
 from backend.database.models.media_file import MediaFile  # noqa: F401
 from backend.database.models.monthly_fiscal_closing import MonthlyFiscalClosing  # noqa: F401
+from backend.database.models.monthly_closing_run import MonthlyClosingRun  # noqa: F401
+from backend.database.models.wallet import WalletHistory  # noqa: F401
 
 
 SCHEMA_STATEMENTS = [
@@ -90,6 +92,26 @@ SCHEMA_STATEMENTS = [
     "ALTER TABLE products ADD COLUMN IF NOT EXISTS travel_pool_cop FLOAT DEFAULT 0.0",
     "ALTER TABLE products ADD COLUMN IF NOT EXISTS company_profit_cop FLOAT DEFAULT 0.0",
     "ALTER TABLE products ADD COLUMN IF NOT EXISTS shipping_cost_cop FLOAT DEFAULT 0.0",
+    """CREATE TABLE IF NOT EXISTS monthly_closing_runs (
+        id SERIAL PRIMARY KEY,
+        closing_type VARCHAR(50) NOT NULL,
+        period VARCHAR(7) NOT NULL,
+        status VARCHAR(30) NOT NULL DEFAULT 'completed',
+        processed_count INTEGER NOT NULL DEFAULT 0,
+        total_distributed_usd FLOAT NOT NULL DEFAULT 0.0,
+        executed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT uq_monthly_closing_type_period UNIQUE (closing_type, period)
+    )""",
+    """CREATE TABLE IF NOT EXISTS wallet_history (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        amount FLOAT NOT NULL,
+        transaction_type VARCHAR(50) NOT NULL,
+        description VARCHAR(500),
+        reference_id VARCHAR(100),
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )""",
+    "CREATE INDEX IF NOT EXISTS ix_wallet_history_user_id ON wallet_history(user_id)",
 ]
 
 

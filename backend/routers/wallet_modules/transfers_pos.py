@@ -15,6 +15,7 @@ from backend.routers.wallet_modules.common import (
     _calculate_system_usage_fee_usd,
     _find_target_user_by_identifier,
 )
+from backend.utils.concurrency import lock_users_ordered, verify_transaction_pin
 
 router = APIRouter()
 
@@ -49,58 +50,7 @@ def process_wallet_transfer(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    from fastapi import HTTPException
-    from backend.routers.auth import pwd_context
     from backend.database.models.wallet_transfer import WalletTransfer
-    import math
-    current_user = db.query(User).filter(User.id == current_user.id).with_for_update().first()
-    
-    # 0. Validación de Bloqueo por Intentos Fallidos de Segunda Clave (Máximo 3 intentos / 24 Horas)
-    now_utc = datetime.utcnow()
-    pin_locked_until = getattr(current_user, "pin_locked_until", None)
-    if pin_locked_until and pin_locked_until > now_utc:
-        remaining_seconds = (pin_locked_until - now_utc).total_seconds()
-        remaining_hours = max(1, math.ceil(remaining_seconds / 3600))
-        remaining_mins = max(1, math.ceil(remaining_seconds / 60))
-        time_msg = f"{remaining_hours} hora(s)" if remaining_hours > 1 else f"{remaining_mins} minuto(s)"
-        raise HTTPException(
-            status_code=403,
-            detail=f"Seguridad Activada: Las transacciones y retiros están bloqueados temporalmente por registrar 3 intentos fallidos con tu Segunda Clave. Podrás intentar nuevamente en {time_msg}."
-        )
-
-    if pin_locked_until and pin_locked_until <= now_utc:
-        current_user.pin_failed_attempts = 0
-        current_user.pin_locked_until = None
-        db.commit()
-
-    if not current_user.transaction_pin:
-        raise HTTPException(status_code=400, detail="Debes configurar tu Segunda Clave (Clave de Transacciones / PIN) en la sección de Seguridad primero.")
-        
-    if not data.pin or not data.pin.strip():
-        raise HTTPException(status_code=400, detail="Debes ingresar tu Segunda Clave (Clave de Transacciones) para autorizar la transferencia.")
-
-    if not pwd_context.verify(data.pin.strip(), current_user.transaction_pin):
-        failed_count = (getattr(current_user, "pin_failed_attempts", 0) or 0) + 1
-        current_user.pin_failed_attempts = failed_count
-        if failed_count >= 3:
-            current_user.pin_locked_until = now_utc + timedelta(hours=24)
-            db.commit()
-            raise HTTPException(
-                status_code=403,
-                detail="Has superado el límite de 3 intentos fallidos con tu Segunda Clave. Por seguridad, los retiros y transferencias han sido bloqueados por 24 horas."
-            )
-        else:
-            attempts_left = 3 - failed_count
-            db.commit()
-            raise HTTPException(
-                status_code=401,
-                detail=f"Segunda Clave incorrecta. Te queda(n) {attempts_left} intento(s) antes del bloqueo de seguridad por 24 horas."
-            )
-
-    if getattr(current_user, "pin_failed_attempts", 0):
-        current_user.pin_failed_attempts = 0
-        current_user.pin_locked_until = None
-        db.commit()
 
     if data.amount <= 0:
         raise HTTPException(status_code=400, detail="El monto debe ser mayor a cero.")
@@ -119,11 +69,26 @@ def process_wallet_transfer(
             detail=f"El límite máximo por transacción y diario entre usuarios es de ${P2P_DAILY_MAX_USD:.2f} USD ($2.700.000 COP)."
         )
 
-    # Validar tope acumulado diario (últimas 24 horas)
+    target_preview = _find_target_user_by_identifier(db, data.recipient_identifier)
+    if not target_preview:
+        raise HTTPException(status_code=404, detail="Usuario destinatario no encontrado.")
+    if target_preview.id == current_user.id:
+        raise HTTPException(status_code=400, detail="No puedes transferir saldo a ti mismo.")
+
+    locked_users = lock_users_ordered(db, [current_user.id, target_preview.id])
+    sender = locked_users.get(current_user.id)
+    target_user = locked_users.get(target_preview.id)
+    if not sender or not target_user:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+
+    verify_transaction_pin(db, sender, data.pin, action_label="la transferencia")
+
+    # Validar tope acumulado diario (últimas 24 horas) bajo bloqueo FOR UPDATE
+    now_utc = datetime.utcnow()
     since_24h = now_utc - timedelta(hours=24)
     transferred_last_24h = float(
         db.query(func.sum(WalletTransfer.amount)).filter(
-            WalletTransfer.sender_id == current_user.id,
+            WalletTransfer.sender_id == sender.id,
             WalletTransfer.transfer_type == "p2p",
             WalletTransfer.status == "completed",
             WalletTransfer.created_at >= since_24h
@@ -140,17 +105,9 @@ def process_wallet_transfer(
                 f"Tu cupo disponible por hoy es de ${remaining_daily_usd:.2f} USD (${remaining_cop:,} COP)."
             )
         )
-        
-    target_user = _find_target_user_by_identifier(db, data.recipient_identifier)
-        
-    if not target_user:
-        raise HTTPException(status_code=404, detail="Usuario destinatario no encontrado.")
-        
-    if target_user.id == current_user.id:
-        raise HTTPException(status_code=400, detail="No puedes transferir saldo a ti mismo.")
-        
-    sender_verified = round(current_user.verified_balance or 0.0, 4)
-    sender_available = round(current_user.available_balance or 0.0, 4)
+
+    sender_verified = round(sender.verified_balance or 0.0, 4)
+    sender_available = round(sender.available_balance or 0.0, 4)
     total_transferable = round(sender_verified + sender_available, 2)
 
     system_fee_usd = _calculate_system_usage_fee_usd(req_amount)
@@ -171,22 +128,22 @@ def process_wallet_transfer(
             status_code=400,
             detail=f"Saldo insuficiente para transferir. Tienes ${total_transferable:.2f} USD disponible."
         )
-        
+
     # Deduct total_to_deduct (monto + tarifa de uso del sistema) from Banco (verified_balance) first, then available_balance if needed
     if round(sender_verified, 2) >= total_required_rounded:
         actual_deduct = min(total_to_deduct, sender_verified)
-        current_user.verified_balance = max(0.0, round(sender_verified - actual_deduct, 4))
+        sender.verified_balance = max(0.0, round(sender_verified - actual_deduct, 4))
     else:
         remainder = round(total_to_deduct - sender_verified, 4)
-        current_user.verified_balance = 0.0
-        current_user.available_balance = max(0.0, round(sender_available - remainder, 4))
+        sender.verified_balance = 0.0
+        sender.available_balance = max(0.0, round(sender_available - remainder, 4))
 
     # Credit recipient's Banco (verified_balance) with the exact amount sent (recipient receives 100%)
     target_user.verified_balance = round((target_user.verified_balance or 0.0) + data.amount, 4)
-    
+
     # Record transfer
     transfer_record = WalletTransfer(
-        sender_id=current_user.id,
+        sender_id=sender.id,
         recipient_id=target_user.id,
         amount=round(data.amount, 2),
         status="completed",
@@ -195,12 +152,12 @@ def process_wallet_transfer(
     db.add(transfer_record)
     db.commit()
     db.refresh(transfer_record)
-    
+
     fee_text = f" (Tarifa de uso del sistema: +${system_fee_usd:.2f} USD)" if system_fee_usd > 0 else ""
     return {
-        "success": True, 
+        "success": True,
         "message": f"Transferencia de ${data.amount:.2f} USD a @{target_user.username} completada con éxito{fee_text}.",
-        "new_balance": current_user.verified_balance,
+        "new_balance": sender.verified_balance,
         "system_fee_usd": system_fee_usd,
         "total_deducted_usd": total_required_rounded
     }
@@ -353,66 +310,51 @@ def approve_pos_request(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    from fastapi import HTTPException
-    from backend.routers.auth import pwd_context
     from backend.database.models.payment_request import PaymentRequest
     from backend.database.models.wallet_transfer import WalletTransfer
     from backend.database.models.merchant import Merchant
-    
-    req = db.query(PaymentRequest).filter(PaymentRequest.id == req_id, PaymentRequest.customer_id == current_user.id).first()
+
+    req = (
+        db.query(PaymentRequest)
+        .filter(
+            PaymentRequest.id == req_id,
+            PaymentRequest.customer_id == current_user.id,
+        )
+        .with_for_update()
+        .first()
+    )
     if not req or req.status != "pending":
         raise HTTPException(status_code=404, detail="Solicitud no válida o ya procesada.")
-        
-    import math
-    current_user = db.query(User).filter(User.id == current_user.id).with_for_update().first()
-    now_utc = datetime.utcnow()
-    pin_locked_until = getattr(current_user, "pin_locked_until", None)
-    if pin_locked_until and pin_locked_until > now_utc:
-        remaining_hours = max(1, math.ceil((pin_locked_until - now_utc).total_seconds() / 3600))
-        raise HTTPException(status_code=403, detail=f"Seguridad Activada: Transacciones bloqueadas por 3 intentos fallidos. Intenta en {remaining_hours} hora(s).")
-    if pin_locked_until and pin_locked_until <= now_utc:
-        current_user.pin_failed_attempts = 0
-        current_user.pin_locked_until = None
-        db.commit()
 
-    if not current_user.transaction_pin:
-        raise HTTPException(status_code=400, detail="Debes configurar tu Clave de Transacciones (PIN) en Seguridad primero.")
-        
-    if not data.pin or not pwd_context.verify(data.pin.strip(), current_user.transaction_pin):
-        failed_count = (getattr(current_user, "pin_failed_attempts", 0) or 0) + 1
-        current_user.pin_failed_attempts = failed_count
-        if failed_count >= 3:
-            current_user.pin_locked_until = now_utc + timedelta(hours=24)
-            db.commit()
-            raise HTTPException(status_code=403, detail="Has superado el límite de 3 intentos fallidos con tu Segunda Clave. Bloqueo por 24 horas activado.")
-        db.commit()
-        raise HTTPException(status_code=401, detail=f"Clave de transacciones incorrecta. Te queda(n) {3 - failed_count} intento(s).")
+    locked_users = lock_users_ordered(db, [current_user.id, req.merchant_id])
+    customer = locked_users.get(current_user.id)
+    merchant_user = locked_users.get(req.merchant_id)
+    if not customer:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado.")
 
-    if getattr(current_user, "pin_failed_attempts", 0):
-        current_user.pin_failed_attempts = 0
-        current_user.pin_locked_until = None
-        db.commit()
-        
-    if (current_user.available_balance or 0.0) < req.amount:
+    verify_transaction_pin(db, customer, data.pin, action_label="el pago POS")
+
+    if not merchant_user:
+        raise HTTPException(status_code=404, detail="Comercio no encontrado.")
+
+    if (customer.available_balance or 0.0) < req.amount:
         raise HTTPException(status_code=400, detail="Saldo insuficiente.")
-        
-    merchant_user = db.query(User).filter(User.id == req.merchant_id).first()
+
     merchant_profile = db.query(Merchant).filter(Merchant.user_id == req.merchant_id).first()
-    
+
     commission_margin = getattr(merchant_profile, 'commission_margin', 20.0) if merchant_profile else 20.0
     tei_commission = req.amount * (commission_margin / 100.0)
     net_amount = req.amount - tei_commission
-    
-    # Update balances
-    current_user.available_balance -= req.amount
-    if not merchant_user.available_balance: merchant_user.available_balance = 0.0
-    merchant_user.available_balance += net_amount
-    
+
+    # Update balances under row locks
+    customer.available_balance = round((customer.available_balance or 0.0) - req.amount, 4)
+    merchant_user.available_balance = round((merchant_user.available_balance or 0.0) + net_amount, 4)
+
     req.status = "approved"
-    
+
     # Record transfer in history
     transfer_record = WalletTransfer(
-        sender_id=current_user.id,
+        sender_id=customer.id,
         recipient_id=merchant_user.id,
         amount=req.amount,
         status="completed",
@@ -420,7 +362,7 @@ def approve_pos_request(
     )
     db.add(transfer_record)
     db.commit()
-    
+
     return {"success": True, "message": "Pago exitoso"}
 
 
@@ -430,13 +372,20 @@ def reject_pos_request(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    from fastapi import HTTPException
     from backend.database.models.payment_request import PaymentRequest
-    
-    req = db.query(PaymentRequest).filter(PaymentRequest.id == req_id, PaymentRequest.customer_id == current_user.id).first()
+
+    req = (
+        db.query(PaymentRequest)
+        .filter(
+            PaymentRequest.id == req_id,
+            PaymentRequest.customer_id == current_user.id,
+        )
+        .with_for_update()
+        .first()
+    )
     if not req or req.status != "pending":
         raise HTTPException(status_code=404, detail="Solicitud no válida o ya procesada.")
-        
+
     req.status = "rejected"
     db.commit()
     return {"success": True, "message": "Solicitud rechazada"}

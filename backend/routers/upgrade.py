@@ -8,7 +8,8 @@ from backend.database.models.order_item import OrderItem
 from backend.mlm.services.unilevel_service import calculate_unilevel_commissions
 from backend.mlm.services.binary_millionaire_service import distribute_millionaire_commissions
 from backend.database.models.binary_millionaire import BinaryMillionaireMember
-from typing import List
+from backend.utils.concurrency import verify_transaction_pin
+from typing import List, Optional
 from pydantic import BaseModel
 
 router = APIRouter(prefix="/api/upgrade", tags=["Upgrade"])
@@ -30,6 +31,7 @@ class UpgradeOption(BaseModel):
 class UpgradePurchase(BaseModel):
     target_level: int
     payment_method: str = "wallet"  # 'wallet' or 'external'
+    pin: Optional[str] = None
 
 @router.get("/options", response_model=List[UpgradeOption])
 def get_upgrade_options(
@@ -145,6 +147,7 @@ def purchase_upgrade(
         }
 
     # 2. Handle Wallet Payment
+    verify_transaction_pin(db, current_user, data.pin, action_label="el avance de paquete con billetera")
     EXCHANGE_RATE = 4000
     cost_usd = cost_cop / EXCHANGE_RATE
     if (current_user.available_balance or 0) < cost_usd:

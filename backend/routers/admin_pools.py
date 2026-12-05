@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from backend.database.connection import get_db
 from backend.database.models.user import User
+from backend.mlm.services.closing_service import ClosingAlreadyExecutedError
 from backend.mlm.services.pool_service import distribute_monthly_pools, MASTER_POOL_NAME
 from backend.utils.auth import get_current_user, require_admin, require_superadmin
 
@@ -24,6 +25,8 @@ def trigger_monthly_distribution(
     try:
         distribute_monthly_pools(db)
         return {"status": "success", "message": "Monthly distribution process completed."}
+    except ClosingAlreadyExecutedError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 

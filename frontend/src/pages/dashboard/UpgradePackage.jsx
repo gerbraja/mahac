@@ -7,6 +7,7 @@ const UpgradePackage = () => {
     const [error, setError] = useState(null);
     const [successMessage, setSuccessMessage] = useState(null);
     const [processing, setProcessing] = useState(false);
+    const [transactionPin, setTransactionPin] = useState('');
 
     useEffect(() => {
         fetchOptions();
@@ -27,6 +28,10 @@ const UpgradePackage = () => {
     };
 
     const handlePurchase = async (targetLevel, cost) => {
+        if (!transactionPin.trim()) {
+            setError('Por favor ingresa tu Segunda Clave (PIN de Transacciones) antes de continuar.');
+            return;
+        }
         if (!window.confirm(`¿Estás seguro de realizar el avance por $${cost.toLocaleString()} COP?`)) return;
 
         setProcessing(true);
@@ -36,9 +41,11 @@ const UpgradePackage = () => {
         try {
             const res = await api.post('/api/upgrade/purchase', {
                 target_level: targetLevel,
-                payment_method: 'wallet'
+                payment_method: 'wallet',
+                pin: transactionPin.trim()
             });
             setSuccessMessage(`¡Felicidades! Has avanzado al Nivel ${res.data.new_level}.`);
+            setTransactionPin('');
             fetchOptions(); // Refresh options
         } catch (err) {
             console.error("Error purchasing upgrade", err);
@@ -71,41 +78,59 @@ const UpgradePackage = () => {
                     <p className="text-lg text-blue-800">Ya tienes el máximo nivel de paquete o no hay avances disponibles para ti.</p>
                 </div>
             ) : (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                    {options.map((opt) => (
-                        <div key={opt.target_level} className="bg-white rounded-xl shadow-lg overflow-hidden border border-gray-200 hover:shadow-xl transition-shadow">
-                            <div className="bg-gradient-to-r from-purple-600 to-indigo-600 p-4">
-                                <h3 className="text-xl font-bold text-white">{opt.name}</h3>
-                                <div className="text-purple-100 text-sm mt-1">Nivel Actual: {opt.current_level} → Nivel {opt.target_level}</div>
-                            </div>
-
-                            <div className="p-6">
-                                <div className="flex justify-between items-center mb-4">
-                                    <span className="text-gray-600">Costo del Avance:</span>
-                                    <span className="text-2xl font-bold text-gray-800">${opt.cost_cop.toLocaleString()} COP</span>
+                <>
+                    <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 mb-6 max-w-md">
+                        <label className="block text-sm font-bold text-amber-900 mb-1">
+                            Segunda Clave (PIN de Transacciones)
+                        </label>
+                        <input
+                            type="password"
+                            value={transactionPin}
+                            onChange={(e) => setTransactionPin(e.target.value)}
+                            placeholder="Ingresa tu Segunda Clave"
+                            disabled={processing}
+                            className="w-full px-3 py-2 border border-amber-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                        />
+                        <p className="text-xs text-amber-800 mt-1">
+                            Requerida para autorizar el pago con saldo de tu billetera.
+                        </p>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                        {options.map((opt) => (
+                            <div key={opt.target_level} className="bg-white rounded-xl shadow-lg overflow-hidden border border-gray-200 hover:shadow-xl transition-shadow">
+                                <div className="bg-gradient-to-r from-purple-600 to-indigo-600 p-4">
+                                    <h3 className="text-xl font-bold text-white">{opt.name}</h3>
+                                    <div className="text-purple-100 text-sm mt-1">Nivel Actual: {opt.current_level} → Nivel {opt.target_level}</div>
                                 </div>
-                                <div className="flex justify-between items-center mb-6">
-                                    <span className="text-gray-600">Puntos Adicionales:</span>
-                                    <span className="text-lg font-semibold text-green-600">+{opt.pv_difference} PV</span>
-                                </div>
 
-                                <button
-                                    onClick={() => handlePurchase(opt.target_level, opt.cost_cop)}
-                                    disabled={processing}
-                                    className={`w-full py-3 px-4 rounded-lg font-bold text-white shadow-md transition-colors ${processing
-                                        ? 'bg-gray-400 cursor-not-allowed'
-                                        : 'bg-indigo-600 hover:bg-indigo-700'
-                                        }`}
-                                >
-                                    {processing ? 'Procesando...' : 'Pagar con Billetera (Saldo)'}
-                                </button>
-                                <p className="text-xs text-center text-gray-500 mt-3">
-                                    Se descontará el valor de tu saldo disponible.
-                                </p>
+                                <div className="p-6">
+                                    <div className="flex justify-between items-center mb-4">
+                                        <span className="text-gray-600">Costo del Avance:</span>
+                                        <span className="text-2xl font-bold text-gray-800">${opt.cost_cop.toLocaleString()} COP</span>
+                                    </div>
+                                    <div className="flex justify-between items-center mb-6">
+                                        <span className="text-gray-600">Puntos Adicionales:</span>
+                                        <span className="text-lg font-semibold text-green-600">+{opt.pv_difference} PV</span>
+                                    </div>
+
+                                    <button
+                                        onClick={() => handlePurchase(opt.target_level, opt.cost_cop)}
+                                        disabled={processing || !transactionPin.trim()}
+                                        className={`w-full py-3 px-4 rounded-lg font-bold text-white shadow-md transition-colors ${processing || !transactionPin.trim()
+                                            ? 'bg-gray-400 cursor-not-allowed'
+                                            : 'bg-indigo-600 hover:bg-indigo-700'
+                                            }`}
+                                    >
+                                        {processing ? 'Procesando...' : 'Pagar con Billetera (Saldo)'}
+                                    </button>
+                                    <p className="text-xs text-center text-gray-500 mt-3">
+                                        Se descontará el valor de tu saldo disponible.
+                                    </p>
+                                </div>
                             </div>
-                        </div>
-                    ))}
-                </div>
+                        ))}
+                    </div>
+                </>
             )}
 
             <div className="mt-8 bg-gray-50 p-6 rounded-lg border border-gray-200">
