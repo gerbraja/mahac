@@ -18,6 +18,7 @@ from backend.schemas.transport import (
 from backend.utils.auth import get_current_user_object as get_current_user
 from backend.utils.concurrency import lock_users_ordered
 from backend.routers.transport_modules.common import _get_commission_rate, get_firebase_db, logger
+from backend.services.exchange_rate_service import ExchangeRateService
 
 router = APIRouter()
 
@@ -32,7 +33,7 @@ def request_trip(payload: TripCreate, db: Session = Depends(get_db), current_use
     unique_user_id = f"TEI-USER-{user_id}"
     
     method = (payload.payment_method or "cash").lower()
-    EXCHANGE_RATE = 4500.0
+    EXCHANGE_RATE = ExchangeRateService.get_internal_rate(db)
 
     if payload.proposed_price <= 0:
         raise HTTPException(status_code=400, detail="El precio propuesto debe ser mayor a cero.")
@@ -226,7 +227,7 @@ def accept_trip(payload: TripAcceptRequest, db: Session = Depends(get_db), curre
     trip.platform_fee = trip.final_price * commission_rate
     trip.driver_earnings = trip.final_price - trip.platform_fee
     
-    EXCHANGE_RATE = 4500.0
+    EXCHANGE_RATE = ExchangeRateService.get_internal_rate(db)
     is_digital = (trip.payment_method in ["tei_bank", "loyalty_bag"])
 
     if is_digital:
@@ -341,7 +342,7 @@ def make_counter_offer(payload: TripCounterOfferRequest, db: Session = Depends(g
     if payload.amount <= 0:
         raise HTTPException(status_code=400, detail="El valor de la contraoferta debe ser mayor a 0.")
 
-    EXCHANGE_RATE = 4500.0
+    EXCHANGE_RATE = ExchangeRateService.get_internal_rate(db)
     if trip.payment_method in ["tei_bank", "loyalty_bag"] and payload.amount > trip.proposed_price:
         passenger = db.query(User).filter(User.id == trip.passenger_id).first()
         diff_usd = (payload.amount - trip.proposed_price) / EXCHANGE_RATE
@@ -447,7 +448,7 @@ def passenger_accept_offer(payload: PassengerAcceptOfferRequest, db: Session = D
     trip.platform_fee = trip.final_price * commission_rate
     trip.driver_earnings = trip.final_price - trip.platform_fee
 
-    EXCHANGE_RATE = 4500.0
+    EXCHANGE_RATE = ExchangeRateService.get_internal_rate(db)
     is_digital = (trip.payment_method in ["tei_bank", "loyalty_bag"])
 
     if is_digital:
@@ -635,7 +636,7 @@ def finish_trip(trip_id: int, db: Session = Depends(get_db), current_user: User 
     locked_users = lock_users_ordered(db, [trip.driver_id, trip.passenger_id])
     driver = locked_users.get(trip.driver_id)
     passenger = locked_users.get(trip.passenger_id)
-    EXCHANGE_RATE = 4500.0
+    EXCHANGE_RATE = ExchangeRateService.get_internal_rate(db)
     
     settlement = {}
     is_digital = (trip.payment_method in ["tei_bank", "loyalty_bag"])
@@ -743,7 +744,7 @@ def cancel_trip(trip_id: int, db: Session = Depends(get_db), current_user: User 
     was_assigned = (trip.status == TripStatus.ASSIGNED)
     driver_id = trip.driver_id
     platform_fee_cop = trip.platform_fee
-    EXCHANGE_RATE = 4500.0
+    EXCHANGE_RATE = ExchangeRateService.get_internal_rate(db)
     
     trip.status = TripStatus.CANCELLED
     

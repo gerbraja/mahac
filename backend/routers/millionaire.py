@@ -9,6 +9,7 @@ from backend.database.models.binary_millionaire import BinaryMillionaireMember
 from backend.database.models.binary import BinaryCommission
 from backend.database.models.user import User
 from backend.utils.auth import get_current_user, require_superadmin, require_owner_or_admin
+from backend.utils.timezone import bogota_datetime_to_utc_naive, now_bogota
 
 router = APIRouter(prefix="/api/binary-millionaire", tags=["Binary Millionaire"])
 
@@ -110,18 +111,18 @@ def get_millionaire_stats(
     # Calculate level statistics (only odd levels 1-27)
     level_stats = []
     odd_levels = [1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27]
-    year_start = datetime(datetime.now().year, 1, 1)
+    now = now_bogota()
+    year_start = bogota_datetime_to_utc_naive(now.year, 1, 1, 0, 0, 0)
     
-    # Cycle logic: 18th to 17th (Colombia Time)
-    now = datetime.now()
+    # Cycle logic: 18th to 17th (Colombia Time -> UTC naive for DB)
     if now.day >= 18:
-        cycle_start = datetime(now.year, now.month, 18)
+        cycle_start = bogota_datetime_to_utc_naive(now.year, now.month, 18, 0, 0, 0)
     else:
         # Previous month
         if now.month == 1:
-            cycle_start = datetime(now.year - 1, 12, 18)
+            cycle_start = bogota_datetime_to_utc_naive(now.year - 1, 12, 18, 0, 0, 0)
         else:
-            cycle_start = datetime(now.year, now.month - 1, 18)
+            cycle_start = bogota_datetime_to_utc_naive(now.year, now.month - 1, 18, 0, 0, 0)
     
     # 1. Single recursive query to count members at all levels up to 27
     level_rows = db.execute(text("""

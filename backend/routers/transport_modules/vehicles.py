@@ -9,6 +9,7 @@ from backend.database.models.transport import Vehicle, VehicleStatus, DriverLega
 from backend.schemas.transport import VehicleCreate, VehicleResponse, DriverStatusUpdate
 from backend.utils.auth import get_current_user_object as get_current_user
 from backend.routers.transport_modules.common import logger
+from backend.services.exchange_rate_service import ExchangeRateService
 
 router = APIRouter()
 
@@ -212,9 +213,9 @@ def get_weather_multiplier(lat: float, lon: float):
 
 
 @router.get("/passenger-balance")
-def get_passenger_balance(current_user: User = Depends(get_current_user)):
+def get_passenger_balance(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     """ Returns current passenger available bank balance and loyalty bag balance in USD and COP """
-    EXCHANGE_RATE = 4500.0
+    EXCHANGE_RATE = ExchangeRateService.get_internal_rate(db)
     banco_usd = float(current_user.verified_balance or 0.0)
     banco_cop = round(banco_usd * EXCHANGE_RATE)
     loyalty_usd = float(current_user.purchase_balance or 0.0)

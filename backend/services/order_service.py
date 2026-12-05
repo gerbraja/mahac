@@ -6,6 +6,7 @@ from backend.database.models.pickup_point import PickupPoint
 from backend.database.models.order import Order
 from backend.database.models.order_item import OrderItem
 from backend.schemas.order import OrderCreate
+from backend.services.exchange_rate_service import ExchangeRateService
 from backend.services.shipping_service import calcular_flete_interrapidisimo
 
 MINIMUM_PURCHASE_COP = 37700.0
@@ -54,6 +55,7 @@ def create_order(db: Session, payload: OrderCreate, current_user):
     total_pv = 0.0
     order_items = []
     productos_flete = []
+    exchange_rate = ExchangeRateService.get_internal_rate(db)
 
     if not payload.items:
         raise ValueError("La orden debe contener al menos un producto.")
@@ -111,7 +113,7 @@ def create_order(db: Session, payload: OrderCreate, current_user):
 
         # Fallback: If product has no USD price, convert from COP
         if subtotal_usd <= 0 and subtotal_cop > 0:
-             subtotal_usd = subtotal_cop / 3800.0
+             subtotal_usd = subtotal_cop / exchange_rate
         elif discount_applied_cop > 0:
              # proportionally reduce USD price
              # calculate original COP
@@ -134,7 +136,7 @@ def create_order(db: Session, payload: OrderCreate, current_user):
             "subtotal_pv": subtotal_pv,
             "selected_options": getattr(item, 'selected_options', None)
         })
-        base_flete_precio = (product.price_local if product.price_local else (product.price_usd * 4000.0)) * item.quantity
+        base_flete_precio = (product.price_local if product.price_local else (product.price_usd * exchange_rate)) * item.quantity
         productos_flete.append({
             "peso_g": (product.weight_grams or 500) * item.quantity,
             "precio": base_flete_precio,

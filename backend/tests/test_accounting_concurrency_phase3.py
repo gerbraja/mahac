@@ -43,6 +43,7 @@ from backend.routers.auth import pwd_context
 from backend.routers.mlm import run_monthly_closing
 from backend.routers.wallet_modules.common import compute_pending_releases_for_user
 from backend.utils.auth import ALGORITHM, SECRET_KEY
+from backend.utils.timezone import now_bogota
 
 TEST_ENGINE = create_engine(
     "sqlite:///:memory:",
@@ -136,7 +137,7 @@ def _create_user(
 
 
 def test_wallet_summary_is_strictly_read_only_and_release_plus_cron_are_idempotent(client, db):
-    now = datetime.now()
+    now = now_bogota()
     cutoff_eligible_dt = datetime(now.year, now.month, 1, 0, 0, 10)
 
     user = _create_user(
@@ -220,7 +221,13 @@ def test_wallet_summary_is_strictly_read_only_and_release_plus_cron_are_idempote
 
 
 def test_p2p_transfer_and_pos_approve_require_pin_lockout_and_pos_idempotency(client, db):
-    sender = _create_user(db, "p2p_sender", verified_balance=50.0, available_balance=40.0)
+    sender = _create_user(
+        db,
+        "p2p_sender",
+        verified_balance=50.0,
+        available_balance=40.0,
+        is_kyc_verified=True,
+    )
     recipient = _create_user(db, "p2p_recipient", available_balance=5.0, verified_balance=0.0)
     sender_headers = _auth_header(sender)
 
@@ -540,9 +547,9 @@ def test_finish_trip_and_merchant_escrow_cron_are_idempotent(client, db):
 
 
 def test_monthly_closing_unifies_wallet_summary_excludes_crypto_and_blocks_duplicate_period(client, db):
-    now = datetime.utcnow()
+    now = now_bogota()
     period_str = now.strftime("%Y-%m")
-    in_month_dt = datetime(now.year, now.month, 1, 0, 0, 10)
+    in_month_dt = datetime(now.year, now.month, 1, 12, 0, 0)
 
     superadmin = _create_user(db, "closing_super", is_admin=True, admin_role="superadmin")
     sponsor = _create_user(db, "closing_sponsor", available_balance=0.0, is_kyc_verified=True)
@@ -609,7 +616,7 @@ def test_monthly_closing_unifies_wallet_summary_excludes_crypto_and_blocks_dupli
 
 
 def test_global_pool_creates_real_payouts_shows_in_summary_and_blocks_duplicate_period(client, db):
-    now = datetime.utcnow()
+    now = now_bogota()
     superadmin = _create_user(db, "pool_super", is_admin=True, admin_role="superadmin")
     diamond_user = _create_user(db, "pool_diamond", available_balance=0.0)
 
@@ -626,7 +633,7 @@ def test_global_pool_creates_real_payouts_shows_in_summary_and_blocks_duplicate_
             total_cop=1000000.0,
             total_pv=1000,
             status="paid",
-            created_at=datetime(now.year, now.month, 1, 0, 0, 10),
+            created_at=datetime(now.year, now.month, 1, 12, 0, 0),
         )
     )
     db.add(GlobalPool(name="Master Pool", total_accumulated=500.0, current_balance=500.0))

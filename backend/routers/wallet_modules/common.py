@@ -15,6 +15,13 @@ from backend.database.models.binary import BinaryCommission
 from backend.database.models.unilevel import UnilevelCommission
 from backend.database.models.binary_global import BinaryGlobalCommission
 from backend.database.models.matrix import MatrixCommission
+from backend.services.exchange_rate_service import DEFAULT_INTERNAL_TEI_RATE
+from backend.utils.timezone import (
+    BOGOTA_TZ,
+    bogota_datetime_to_utc_naive,
+    now_bogota,
+    to_bogota,
+)
 
 
 BANK_TRANSFER_MINIMUM_USD = 11.0  # Mínimo para transferir al Banco y retirar a Banco Personal ($49,500 COP)
@@ -29,7 +36,7 @@ P2P_TRANSFER_MINIMUM_USD = 3.0  # Mínimo para transferir entre usuarios de la p
 P2P_DAILY_MAX_USD = 600.0  # Límite máximo diario para transferencias entre usuarios ($600 USD / $2,700,000 COP)
 
 
-COP_EXCHANGE_RATE = 4500.0
+COP_EXCHANGE_RATE = DEFAULT_INTERNAL_TEI_RATE
 
 
 def _apply_withholding(db: Session, user: User, gross_amount: float, release_type: str, today_year: int) -> float:
@@ -114,15 +121,16 @@ def _require_superadmin_debug_key(current_user: User, key: str) -> None:
         raise HTTPException(status_code=403, detail="Forbidden")
 
 
-def _calculate_system_usage_fee_usd(amount_usd: float) -> float:
+def _calculate_system_usage_fee_usd(amount_usd: float, exchange_rate: Optional[float] = None) -> float:
     """
-    Calcula la Tarifa por Uso del Sistema escalonada (en USD) según el monto en COP (Tasa 1 USD = 4500 COP):
-      - Hasta $200.000 COP (<= $44.44 USD): $0.00 USD (Gratis)
-      - Mayor a $200.000 COP hasta $1.200.000 COP: +$0.50 USD ($2.250 COP)
-      - Mayor a $1.200.000 COP hasta $2.000.000 COP: +$1.10 USD ($4.950 COP)
-      - Mayor a $2.000.000 COP: +$2.20 USD ($9.900 COP)
+    Calcula la Tarifa por Uso del Sistema escalonada (en USD) según el monto en COP:
+      - Hasta $200.000 COP: $0.00 USD (Gratis)
+      - Mayor a $200.000 COP hasta $1.200.000 COP: +$0.50 USD
+      - Mayor a $1.200.000 COP hasta $2.000.000 COP: +$1.10 USD
+      - Mayor a $2.000.000 COP: +$2.20 USD
     """
-    amount_cop = round((amount_usd or 0.0) * COP_EXCHANGE_RATE)
+    rate = float(exchange_rate) if exchange_rate and exchange_rate > 0 else COP_EXCHANGE_RATE
+    amount_cop = round((amount_usd or 0.0) * rate)
     if amount_cop > 2000000:
         return 2.20
     elif amount_cop > 1200000:
@@ -168,21 +176,28 @@ def compute_pending_releases_for_user(
 ) -> dict:
     """
     Pure read-only calculation of pending commission releases into Caja Fuerte (bank_balance).
-    Evaluates monthly cutoffs (days 01, 11, 21 at 00:01) sequentially against available_balance
-    and excludes non-fiat crypto_bonus rows from general release totals.
+    Evaluates monthly cutoffs (days 01, 11, 21 at 00:01 America/Bogota) sequentially against
+    available_balance and excludes non-fiat crypto_bonus rows from general release totals.
     """
-    ref_now = now or datetime.now()
+    if now is None:
+        ref_now = now_bogota()
+    elif now.tzinfo is None:
+        ref_now = now.replace(tzinfo=BOGOTA_TZ)
+    else:
+        ref_now = to_bogota(now)
+
     year, month, day = ref_now.year, ref_now.month, ref_now.day
     remaining_avail = max(0.0, float(user.available_balance or 0.0))
 
     pending_matrix = 0.0
-    cutoff_matrix = datetime(year, month, 11, 0, 1, 0)
-    if ref_now >= cutoff_matrix:
+    cutoff_matrix_co = datetime(year, month, 11, 0, 1, 0, tzinfo=BOGOTA_TZ)
+    cutoff_matrix_utc = bogota_datetime_to_utc_naive(year, month, 11, 0, 1, 0)
+    if ref_now >= cutoff_matrix_co:
         matrix_total = (
             db.query(func.sum(MatrixCommission.amount))
             .filter(
                 MatrixCommission.user_id == user.id,
-                MatrixCommission.created_at <= cutoff_matrix,
+                MatrixCommission.created_at <= cutoff_matrix_utc,
             )
             .scalar()
             or 0.0
@@ -192,14 +207,15 @@ def compute_pending_releases_for_user(
         remaining_avail = max(0.0, round(remaining_avail - pending_matrix, 4))
 
     pending_millionaire = 0.0
-    cutoff_millionaire = datetime(year, month, 21, 0, 1, 0)
-    if ref_now >= cutoff_millionaire:
+    cutoff_millionaire_co = datetime(year, month, 21, 0, 1, 0, tzinfo=BOGOTA_TZ)
+    cutoff_millionaire_utc = bogota_datetime_to_utc_naive(year, month, 21, 0, 1, 0)
+    if ref_now >= cutoff_millionaire_co:
         millionaire_total = (
             db.query(func.sum(BinaryCommission.commission_amount))
             .filter(
                 BinaryCommission.user_id == user.id,
                 BinaryCommission.type == "millionaire_level_bonus",
-                BinaryCommission.created_at <= cutoff_millionaire,
+                BinaryCommission.created_at <= cutoff_millionaire_utc,
             )
             .scalar()
             or 0.0
@@ -209,14 +225,15 @@ def compute_pending_releases_for_user(
         remaining_avail = max(0.0, round(remaining_avail - pending_millionaire, 4))
 
     pending_general = 0.0
-    cutoff_general = datetime(year, month, 1, 0, 1, 0)
-    if ref_now >= cutoff_general:
+    cutoff_general_co = datetime(year, month, 1, 0, 1, 0, tzinfo=BOGOTA_TZ)
+    cutoff_general_utc = bogota_datetime_to_utc_naive(year, month, 1, 0, 1, 0)
+    if ref_now >= cutoff_general_co:
         bin_gen = (
             db.query(func.sum(BinaryCommission.commission_amount))
             .filter(
                 BinaryCommission.user_id == user.id,
                 func.coalesce(BinaryCommission.type, "") != "millionaire_level_bonus",
-                BinaryCommission.created_at <= cutoff_general,
+                BinaryCommission.created_at <= cutoff_general_utc,
             )
             .scalar()
             or 0.0
@@ -225,7 +242,7 @@ def compute_pending_releases_for_user(
             db.query(func.sum(BinaryGlobalCommission.commission_amount))
             .filter(
                 BinaryGlobalCommission.user_id == user.id,
-                BinaryGlobalCommission.paid_at <= cutoff_general,
+                BinaryGlobalCommission.paid_at <= cutoff_general_utc,
             )
             .scalar()
             or 0.0
@@ -235,7 +252,7 @@ def compute_pending_releases_for_user(
             .filter(
                 UnilevelCommission.user_id == user.id,
                 func.coalesce(UnilevelCommission.type, "") != "crypto_bonus",
-                UnilevelCommission.created_at <= cutoff_general,
+                UnilevelCommission.created_at <= cutoff_general_utc,
             )
             .scalar()
             or 0.0
@@ -244,7 +261,7 @@ def compute_pending_releases_for_user(
             db.query(func.sum(SponsorshipCommission.commission_amount))
             .filter(
                 SponsorshipCommission.sponsor_id == user.id,
-                SponsorshipCommission.created_at <= cutoff_general,
+                SponsorshipCommission.created_at <= cutoff_general_utc,
             )
             .scalar()
             or 0.0
@@ -253,7 +270,7 @@ def compute_pending_releases_for_user(
             db.query(func.sum(GlobalPoolPayout.amount))
             .filter(
                 GlobalPoolPayout.user_id == user.id,
-                GlobalPoolPayout.created_at <= cutoff_general,
+                GlobalPoolPayout.created_at <= cutoff_general_utc,
             )
             .scalar()
             or 0.0
@@ -263,7 +280,7 @@ def compute_pending_releases_for_user(
             for qr in db.query(UserQualifiedRank)
             .filter(
                 UserQualifiedRank.user_id == user.id,
-                UserQualifiedRank.achieved_at <= cutoff_general,
+                UserQualifiedRank.achieved_at <= cutoff_general_utc,
             )
             .all()
             if qr.rank and qr.rank.reward_amount

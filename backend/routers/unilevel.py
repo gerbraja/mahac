@@ -9,6 +9,7 @@ from backend.database.models.unilevel import UnilevelMember, UnilevelCommission
 from backend.database.models.user import User
 from backend.database.models.sponsorship import SponsorshipCommission
 from backend.utils.auth import get_current_user, require_superadmin, require_owner_or_admin
+from backend.utils.timezone import bogota_datetime_to_utc_naive, now_bogota
 
 router = APIRouter(prefix="/api/unilevel", tags=["Unilevel"])
 
@@ -158,15 +159,19 @@ def get_unilevel_stats(
         SponsorshipCommission.sponsor_id == user_id
     ).scalar() or 0
     
-    # Get monthly earnings (current month)
-    from datetime import datetime
-    current_month = datetime.now().month
-    current_year = datetime.now().year
-    
+    # Get monthly earnings (current month in America/Bogota)
+    now_co = now_bogota()
+    month_start = bogota_datetime_to_utc_naive(now_co.year, now_co.month, 1, 0, 0, 0)
+    next_month_start = (
+        bogota_datetime_to_utc_naive(now_co.year + 1, 1, 1, 0, 0, 0)
+        if now_co.month == 12
+        else bogota_datetime_to_utc_naive(now_co.year, now_co.month + 1, 1, 0, 0, 0)
+    )
+
     monthly_earnings = db.query(func.sum(UnilevelCommission.commission_amount)).filter(
         UnilevelCommission.user_id == user_id,
-        func.extract('month', UnilevelCommission.created_at) == current_month,
-        func.extract('year', UnilevelCommission.created_at) == current_year
+        UnilevelCommission.created_at >= month_start,
+        UnilevelCommission.created_at < next_month_start,
     ).scalar() or 0
     
     

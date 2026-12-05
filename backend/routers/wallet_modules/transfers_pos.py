@@ -9,12 +9,12 @@ from backend.database.connection import get_db
 from backend.utils.auth import get_current_user
 from backend.database.models.user import User
 from backend.routers.wallet_modules.common import (
-    COP_EXCHANGE_RATE,
     P2P_DAILY_MAX_USD,
     P2P_TRANSFER_MINIMUM_USD,
     _calculate_system_usage_fee_usd,
     _find_target_user_by_identifier,
 )
+from backend.services.exchange_rate_service import ExchangeRateService
 from backend.utils.concurrency import lock_users_ordered, verify_transaction_pin
 
 router = APIRouter()
@@ -24,6 +24,7 @@ class TransferCreate(BaseModel):
     recipient_identifier: str
     amount: float
     pin: str
+    source_wallet: str = "bank"  # "bank" (verified_balance -> verified_balance) | "consumption" (available_balance -> purchase_balance)
 
 
 @router.get("/lookup_user")
@@ -55,18 +56,28 @@ def process_wallet_transfer(
     if data.amount <= 0:
         raise HTTPException(status_code=400, detail="El monto debe ser mayor a cero.")
 
+    source_wallet = (data.source_wallet or "bank").strip().lower()
+    if source_wallet not in ("bank", "consumption"):
+        raise HTTPException(
+            status_code=400,
+            detail="Origen de transferencia inválido. Usa 'bank' (Banco TEI) o 'consumption' (Bolsa de Fidelización).",
+        )
+
+    exchange_rate = ExchangeRateService.get_internal_rate(db)
     req_amount = round(data.amount, 2)
 
     if req_amount < P2P_TRANSFER_MINIMUM_USD:
+        min_cop = int(round(P2P_TRANSFER_MINIMUM_USD * exchange_rate))
         raise HTTPException(
             status_code=400,
-            detail=f"El monto mínimo para transferir entre usuarios de la plataforma es de ${P2P_TRANSFER_MINIMUM_USD:.2f} USD ($13.500 COP)."
+            detail=f"El monto mínimo para transferir entre usuarios de la plataforma es de ${P2P_TRANSFER_MINIMUM_USD:.2f} USD (${min_cop:,} COP)."
         )
 
     if req_amount > P2P_DAILY_MAX_USD:
+        max_cop = int(round(P2P_DAILY_MAX_USD * exchange_rate))
         raise HTTPException(
             status_code=400,
-            detail=f"El límite máximo por transacción y diario entre usuarios es de ${P2P_DAILY_MAX_USD:.2f} USD ($2.700.000 COP)."
+            detail=f"El límite máximo por transacción y diario entre usuarios es de ${P2P_DAILY_MAX_USD:.2f} USD (${max_cop:,} COP)."
         )
 
     target_preview = _find_target_user_by_identifier(db, data.recipient_identifier)
@@ -83,63 +94,91 @@ def process_wallet_transfer(
 
     verify_transaction_pin(db, sender, data.pin, action_label="la transferencia")
 
+    if source_wallet == "bank" and not sender.is_kyc_verified:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Para transferir saldo de Banco (retirable) entre usuarios debes tener tu KYC aprobado "
+                "y haber aplicado retenciones. Si aún no tienes KYC, usa la modalidad de consumo (Bolsa de Fidelización)."
+            ),
+        )
+
     # Validar tope acumulado diario (últimas 24 horas) bajo bloqueo FOR UPDATE
     now_utc = datetime.utcnow()
     since_24h = now_utc - timedelta(hours=24)
     transferred_last_24h = float(
         db.query(func.sum(WalletTransfer.amount)).filter(
             WalletTransfer.sender_id == sender.id,
-            WalletTransfer.transfer_type == "p2p",
+            WalletTransfer.transfer_type.in_(["p2p", "p2p_consumption"]),
             WalletTransfer.status == "completed",
             WalletTransfer.created_at >= since_24h
         ).scalar() or 0.0
     )
     remaining_daily_usd = round(max(0.0, P2P_DAILY_MAX_USD - transferred_last_24h), 2)
     if round(transferred_last_24h + req_amount, 2) > P2P_DAILY_MAX_USD:
-        remaining_cop = int(round(remaining_daily_usd * COP_EXCHANGE_RATE))
+        max_cop = int(round(P2P_DAILY_MAX_USD * exchange_rate))
+        remaining_cop = int(round(remaining_daily_usd * exchange_rate))
         raise HTTPException(
             status_code=400,
             detail=(
-                f"Superas el límite máximo diario de transferencias entre usuarios ($600.00 USD / $2.700.000 COP). "
+                f"Superas el límite máximo diario de transferencias entre usuarios ($600.00 USD / ${max_cop:,} COP). "
                 f"Hoy ya has transferido ${transferred_last_24h:.2f} USD. "
                 f"Tu cupo disponible por hoy es de ${remaining_daily_usd:.2f} USD (${remaining_cop:,} COP)."
             )
         )
 
-    sender_verified = round(sender.verified_balance or 0.0, 4)
-    sender_available = round(sender.available_balance or 0.0, 4)
-    total_transferable = round(sender_verified + sender_available, 2)
-
-    system_fee_usd = _calculate_system_usage_fee_usd(req_amount)
+    system_fee_usd = _calculate_system_usage_fee_usd(req_amount, exchange_rate=exchange_rate)
     total_to_deduct = round(data.amount + system_fee_usd, 4)
     total_required_rounded = round(req_amount + system_fee_usd, 2)
 
-    if total_transferable < total_required_rounded:
-        if system_fee_usd > 0:
+    if source_wallet == "bank":
+        sender_verified = round(sender.verified_balance or 0.0, 4)
+        if round(sender_verified, 2) < total_required_rounded:
+            if system_fee_usd > 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Saldo insuficiente en Banco TEI para cubrir el monto a transferir (${req_amount:.2f} USD) "
+                        f"más la tarifa de uso del sistema (+${system_fee_usd:.2f} USD). "
+                        f"Total requerido: ${total_required_rounded:.2f} USD | Disponible en Banco: ${sender_verified:.2f} USD."
+                    )
+                )
             raise HTTPException(
                 status_code=400,
-                detail=(
-                    f"Saldo insuficiente para cubrir el monto a transferir (${req_amount:.2f} USD) "
-                    f"más la tarifa de uso del sistema (+${system_fee_usd:.2f} USD). "
-                    f"Total requerido: ${total_required_rounded:.2f} USD | Disponible: ${total_transferable:.2f} USD."
-                )
+                detail=f"Saldo insuficiente en Banco TEI para transferir. Tienes ${sender_verified:.2f} USD disponible."
             )
-        raise HTTPException(
-            status_code=400,
-            detail=f"Saldo insuficiente para transferir. Tienes ${total_transferable:.2f} USD disponible."
-        )
 
-    # Deduct total_to_deduct (monto + tarifa de uso del sistema) from Banco (verified_balance) first, then available_balance if needed
-    if round(sender_verified, 2) >= total_required_rounded:
         actual_deduct = min(total_to_deduct, sender_verified)
         sender.verified_balance = max(0.0, round(sender_verified - actual_deduct, 4))
+        target_user.verified_balance = round((target_user.verified_balance or 0.0) + data.amount, 4)
+        tx_type = "p2p"
+        destination_wallet = "verified_balance"
+        new_sender_balance = sender.verified_balance
+        dest_label = "Banco TEI"
     else:
-        remainder = round(total_to_deduct - sender_verified, 4)
-        sender.verified_balance = 0.0
-        sender.available_balance = max(0.0, round(sender_available - remainder, 4))
+        sender_available = round(sender.available_balance or 0.0, 4)
+        if round(sender_available, 2) < total_required_rounded:
+            if system_fee_usd > 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Saldo insuficiente en Disponible para cubrir el monto a transferir (${req_amount:.2f} USD) "
+                        f"más la tarifa de uso del sistema (+${system_fee_usd:.2f} USD). "
+                        f"Total requerido: ${total_required_rounded:.2f} USD | Disponible: ${sender_available:.2f} USD."
+                    )
+                )
+            raise HTTPException(
+                status_code=400,
+                detail=f"Saldo insuficiente en Disponible para transferir a Bolsa de Fidelización. Tienes ${sender_available:.2f} USD disponible."
+            )
 
-    # Credit recipient's Banco (verified_balance) with the exact amount sent (recipient receives 100%)
-    target_user.verified_balance = round((target_user.verified_balance or 0.0) + data.amount, 4)
+        actual_deduct = min(total_to_deduct, sender_available)
+        sender.available_balance = max(0.0, round(sender_available - actual_deduct, 4))
+        target_user.purchase_balance = round((target_user.purchase_balance or 0.0) + data.amount, 4)
+        tx_type = "p2p_consumption"
+        destination_wallet = "purchase_balance"
+        new_sender_balance = sender.available_balance
+        dest_label = "Bolsa de Fidelización"
 
     # Record transfer
     transfer_record = WalletTransfer(
@@ -147,7 +186,7 @@ def process_wallet_transfer(
         recipient_id=target_user.id,
         amount=round(data.amount, 2),
         status="completed",
-        transfer_type="p2p"
+        transfer_type=tx_type
     )
     db.add(transfer_record)
     db.commit()
@@ -156,8 +195,10 @@ def process_wallet_transfer(
     fee_text = f" (Tarifa de uso del sistema: +${system_fee_usd:.2f} USD)" if system_fee_usd > 0 else ""
     return {
         "success": True,
-        "message": f"Transferencia de ${data.amount:.2f} USD a @{target_user.username} completada con éxito{fee_text}.",
-        "new_balance": sender.verified_balance,
+        "message": f"Transferencia de ${data.amount:.2f} USD a @{target_user.username} ({dest_label}) completada con éxito{fee_text}.",
+        "source_wallet": source_wallet,
+        "destination_wallet": destination_wallet,
+        "new_balance": new_sender_balance,
         "system_fee_usd": system_fee_usd,
         "total_deducted_usd": total_required_rounded
     }
@@ -191,6 +232,7 @@ def get_transfer_history(db: Session = Depends(get_db), current_user: User = Dep
         results.append({
             "id": tx.id,
             "type": "transfer_sent" if is_sender else "transfer_received",
+            "transfer_type": tx.transfer_type,
             "amount": tx.amount,
             "date": tx.created_at.isoformat(),
             "counterparty": counterparty.username if counterparty else "Unknown",

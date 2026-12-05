@@ -9,6 +9,7 @@ from backend.database.models.merchant import Merchant, MerchantStatus
 from backend.database.models.merchant_product import MerchantProduct
 from backend.database.models.merchant_order import MerchantOrder, MerchantOrderItem, MerchantOrderStatus
 from backend.database.models.user import User
+from backend.services.exchange_rate_service import ExchangeRateService
 from backend.utils.auth import get_current_user
 from backend.utils.concurrency import lock_users_ordered, verify_transaction_pin
 
@@ -158,7 +159,7 @@ def store_checkout(store_slug: str, data: StoreCheckoutRequest, db: Session = De
     commission_amount = total_amount_cop * (commission_pct / 100.0)
     shipping_cost = 15000.0
     total_cop = total_amount_cop + shipping_cost
-    EXCHANGE_RATE = 4500.0
+    EXCHANGE_RATE = ExchangeRateService.get_internal_rate(db)
     total_usd = total_cop / EXCHANGE_RATE
     commission_usd = commission_amount / EXCHANGE_RATE
 

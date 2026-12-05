@@ -415,6 +415,7 @@ async def sync_trm_prices(
     """
     import httpx
     from sqlalchemy import func
+    from backend.services.exchange_rate_service import ExchangeRateService, MARKET_TRM_KEY
     
     trm_value = None
     source = "fallback"
@@ -440,7 +441,7 @@ async def sync_trm_prices(
             print(f"Error fetching TRM from API: {e}")
             
         if not trm_value:
-            trm_value = 4000.00
+            trm_value = ExchangeRateService.get_market_trm(db)
             source = "fallback"
 
     try:
@@ -451,6 +452,14 @@ async def sync_trm_prices(
         ).update({
             ProductModel.price_usd: func.round(cast(ProductModel.price_local / trm_value, Numeric), 2)
         }, synchronize_session=False)
+        ExchangeRateService.set_rate(
+            db,
+            MARKET_TRM_KEY,
+            trm_value,
+            source=source,
+            updated_by_user_id=current_user.id,
+            commit=False,
+        )
         db.commit()
         
         return {

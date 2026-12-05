@@ -63,4 +63,8 @@ try:
     from . import monthly_fiscal_closing
 except Exception:
     pass
+try:
+    from . import exchange_rate
+except Exception:
+    pass
 

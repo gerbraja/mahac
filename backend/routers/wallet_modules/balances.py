@@ -29,7 +29,9 @@ from backend.routers.wallet_modules.common import (
     compute_pending_releases_for_user,
     execute_user_release_to_vault,
 )
+from backend.services.exchange_rate_service import ExchangeRateService
 from backend.utils.concurrency import verify_transaction_pin
+from backend.utils.timezone import now_bogota
 
 router = APIRouter()
 
@@ -351,7 +353,7 @@ def get_withdrawal_status(current_user: User = Depends(get_current_user), db: Se
     - max_withdrawable: float (user.verified_balance)
     - message: string
     """
-    today = datetime.now().day
+    today = now_bogota().day
     
     # Windows: 13-16, 23-26, 3-6 (Retiros días 13, 23 y 03)
     is_active = (13 <= today <= 16) or (23 <= today <= 26) or (3 <= today <= 6)
@@ -415,15 +417,17 @@ def transfer_to_bank(
     gross = round(current_user.bank_balance or 0.0, 4)
 
     # 2. Check minimum
+    exchange_rate = ExchangeRateService.get_internal_rate(db)
     if round(gross, 2) < BANK_TRANSFER_MINIMUM_USD:
+        min_cop = int(round(BANK_TRANSFER_MINIMUM_USD * exchange_rate))
         raise HTTPException(
             status_code=400,
-            detail=f"El saldo en Caja Fuerte debe ser de al menos ${BANK_TRANSFER_MINIMUM_USD:.2f} USD ($49.500 COP) para transferir al Banco. "
+            detail=f"El saldo en Caja Fuerte debe ser de al menos ${BANK_TRANSFER_MINIMUM_USD:.2f} USD (${min_cop:,} COP) para transferir al Banco. "
                    f"Tu saldo actual es ${gross:.2f} USD."
         )
 
     # 3. Apply withholding (ReteFuente + ReteICA)
-    today_year = datetime.now().year
+    today_year = now_bogota().year
     net_amount = _apply_withholding(db, current_user, gross, 'vault_to_bank', today_year)
 
     # 4. Move funds
@@ -454,8 +458,9 @@ def get_release_status(db: Session = Depends(get_db), current_user: User = Depen
     """
     import math
     from backend.database.models.wallet_transfer import WalletTransfer
-    today = datetime.now()
+    today = now_bogota()
     day = today.day
+    exchange_rate = ExchangeRateService.get_internal_rate(db)
 
     rel = compute_pending_releases_for_user(db, current_user, now=today)
     active_window = rel["active_window"]
@@ -505,7 +510,7 @@ def get_release_status(db: Session = Depends(get_db), current_user: User = Depen
     transferred_today_usd = float(
         db.query(func.sum(WalletTransfer.amount)).filter(
             WalletTransfer.sender_id == current_user.id,
-            WalletTransfer.transfer_type == "p2p",
+            WalletTransfer.transfer_type.in_(["p2p", "p2p_consumption"]),
             WalletTransfer.status == "completed",
             WalletTransfer.created_at >= since_24h
         ).scalar() or 0.0
@@ -525,7 +530,10 @@ def get_release_status(db: Session = Depends(get_db), current_user: User = Depen
         "verified_balance": verified_bal,
         "vault_balance": vault_bal,
         "available_balance": avail_bal,
-        "transferable_balance": float(f"{verified_bal + avail_bal:.2f}"),
+        "transferable_balance": verified_bal,
+        "consumption_transferable_balance": avail_bal,
+        "p2p_bank_requires_kyc": True,
+        "exchange_rate_cop": exchange_rate,
         "min_withdrawal_usd": BANK_WITHDRAWAL_MINIMUM_USD,
         "min_transfer_usd": P2P_TRANSFER_MINIMUM_USD,
         "max_daily_transfer_usd": P2P_DAILY_MAX_USD,
@@ -591,9 +599,10 @@ def request_withdrawal(
     current_user = db.query(User).filter(User.id == current_user.id).with_for_update().first()
     verify_transaction_pin(db, current_user, data.pin, action_label="el retiro a banco personal")
 
-    # 0. Date Validation
-    today = datetime.now()
+    # 0. Date Validation (America/Bogota)
+    today = now_bogota()
     day = today.day
+    exchange_rate = ExchangeRateService.get_internal_rate(db)
     if not ((13 <= day <= 16) or (23 <= day <= 26) or (3 <= day <= 6)):
         raise HTTPException(
             status_code=400,
@@ -607,11 +616,12 @@ def request_withdrawal(
             detail="Debes verificar tu identidad (KYC) antes de solicitar un retiro. Sube tus documentos en 'Mi Perfil'."
         )
 
-    # Minimum Amount Check ($11 USD / $49,500 COP)
+    # Minimum Amount Check ($11 USD)
     if round(data.amount, 2) < BANK_WITHDRAWAL_MINIMUM_USD:
+        min_cop = int(round(BANK_WITHDRAWAL_MINIMUM_USD * exchange_rate))
         raise HTTPException(
             status_code=400, 
-            detail=f"El monto mínimo de retiro a Banco Personal es de ${BANK_WITHDRAWAL_MINIMUM_USD:.2f} USD ($49.500 COP)."
+            detail=f"El monto mínimo de retiro a Banco Personal es de ${BANK_WITHDRAWAL_MINIMUM_USD:.2f} USD (${min_cop:,} COP)."
         )
 
     # 1. Validate against BANK BALANCE (verified_balance) + Tiered System Usage Fee
@@ -620,7 +630,7 @@ def request_withdrawal(
         
     verified_bal = round(current_user.verified_balance or 0.0, 2)
     req_amount = round(data.amount, 2)
-    system_fee_usd = _calculate_system_usage_fee_usd(req_amount)
+    system_fee_usd = _calculate_system_usage_fee_usd(req_amount, exchange_rate=exchange_rate)
     total_required_usd = round(req_amount + system_fee_usd, 2)
 
     if req_amount > verified_bal:
@@ -654,7 +664,7 @@ def request_withdrawal(
             ).all()
             
             total_pending_cop = sum(tx.commission_amount for tx in pending_txs)
-            total_pending_usd = total_pending_cop / 4500.0
+            total_pending_usd = total_pending_cop / exchange_rate
             
             if total_pending_usd > 0:
                 if withdrawal_amount >= total_pending_usd:
@@ -662,7 +672,7 @@ def request_withdrawal(
                     # Mark as paid
                     for tx in pending_txs:
                         tx.status = "paid_by_merchant"
-                        tx.paid_at = datetime.now()
+                        tx.paid_at = datetime.utcnow()
                 else:
                     raise HTTPException(status_code=400, detail=f"Tu deuda de comisiones por ventas en efectivo (${total_pending_usd:.2f} USD) supera el monto que intentas retirar. Por favor liquida tu deuda primero o aumenta el monto de retiro.")
 
@@ -745,11 +755,12 @@ def pay_order(
         raise HTTPException(status_code=400, detail="Este pedido ya ha sido pagado.")
 
     # 3. Check Balance
+    exchange_rate = ExchangeRateService.get_internal_rate(db)
     amount_to_deduct = order.total_usd
 
     # SAFETY: Force recalculation if total_usd is missing or zero
     if amount_to_deduct <= 0 and order.total_cop > 0:
-         amount_to_deduct = order.total_cop / 4500.0
+         amount_to_deduct = order.total_cop / exchange_rate
     
     if amount_to_deduct <= 0:
          raise HTTPException(status_code=400, detail="Monto del pedido inválido (0 USD). Contacte soporte.")
@@ -763,7 +774,7 @@ def pay_order(
         if round(loyalty_bal, 2) < round(amount_to_deduct, 2):
             raise HTTPException(
                 status_code=400,
-                detail=f"Saldo insuficiente en Bolsa de Fidelización TEI. Tienes ${loyalty_bal:.2f} USD (${loyalty_bal*4500:,.0f} COP) y necesitas ${amount_to_deduct:.2f} USD (${amount_to_deduct*4500:,.0f} COP)."
+                detail=f"Saldo insuficiente en Bolsa de Fidelización TEI. Tienes ${loyalty_bal:.2f} USD (${loyalty_bal*exchange_rate:,.0f} COP) y necesitas ${amount_to_deduct:.2f} USD (${amount_to_deduct*exchange_rate:,.0f} COP)."
             )
     else:
         total_usable = round(verified_bal + vault_bal + loyalty_bal, 2)
@@ -858,8 +869,7 @@ def get_withholding_certificate(
     Available from January of the following fiscal year.
     Used by the frontend to render the downloadable certificate.
     """
-    from datetime import datetime
-    current_year = datetime.now().year
+    current_year = now_bogota().year
 
     # Certificate only available for completed fiscal years
     if year >= current_year:
@@ -915,5 +925,5 @@ def get_withholding_certificate(
             }
             for r in records
         ],
-        "generated_at": datetime.now().isoformat(),
+        "generated_at": now_bogota().isoformat(),
     }

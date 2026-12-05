@@ -16,6 +16,8 @@ from backend.database.models.withholding import WithholdingRecord
 from backend.database.models.unilevel import UnilevelCommission
 from backend.database.models.binary import BinaryCommission
 from backend.database.models.sponsorship import SponsorshipCommission
+from backend.services.exchange_rate_service import ExchangeRateService
+from backend.utils.timezone import bogota_datetime_to_utc_naive, now_bogota
 
 MESES_ES = {
     1: "Enero", 2: "Febrero", 3: "Marzo", 4: "Abril",
@@ -25,37 +27,35 @@ MESES_ES = {
 
 def get_period_dates(period: str):
     """
-    Returns (start_dt, end_dt) for the P&L calculations.
+    Returns naive UTC (start_dt, end_dt) aligned with America/Bogota calendar boundaries.
     """
-    now = datetime.utcnow()
+    now_co = now_bogota()
+    end = datetime.utcnow()
     if period == "this_month":
-        start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-        end = now
+        start = bogota_datetime_to_utc_naive(now_co.year, now_co.month, 1, 0, 0, 0)
     elif period == "last_month":
-        first_this = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        first_this = bogota_datetime_to_utc_naive(now_co.year, now_co.month, 1, 0, 0, 0)
         end = first_this - timedelta(microseconds=1)
-        start = (first_this - relativedelta(months=1))
+        prev_m = now_co.replace(day=1) - relativedelta(months=1)
+        start = bogota_datetime_to_utc_naive(prev_m.year, prev_m.month, 1, 0, 0, 0)
     elif period == "this_year":
-        start = now.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
-        end = now
+        start = bogota_datetime_to_utc_naive(now_co.year, 1, 1, 0, 0, 0)
     elif period == "all":
         start = datetime(2000, 1, 1)
-        end = now
     else:  # default "30d"
-        end = now
-        start = now - timedelta(days=30)
+        start = end - timedelta(days=30)
     return start, end
 
 def calculate_financial_statement(db: Session, period: str = "30d", country: str = None) -> dict:
     """
     Calculates P&L and Balance Sheet stats for the admin dashboard.
-    - USD commissions are converted to COP using a fixed exchange rate of $4,500 COP.
+    - USD commissions are converted to COP using ExchangeRateService internal TEI rate.
     """
     start_dt, end_dt = get_period_dates(period)
     paid_statuses = ["pagado", "paid", "shipped", "delivered", "completado", "en_preparacion"]
 
     # Exchange rate conversion
-    USD_TO_COP_RATE = 4500.0
+    USD_TO_COP_RATE = ExchangeRateService.get_internal_rate(db)
 
     # ─────────────────────────────────────────────────────────────────
     # 1. INGRESOS (REVENUE) - Period dependent

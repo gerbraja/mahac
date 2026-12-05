@@ -8,6 +8,7 @@ from backend.database.models.order_item import OrderItem
 from backend.mlm.services.unilevel_service import calculate_unilevel_commissions
 from backend.mlm.services.binary_millionaire_service import distribute_millionaire_commissions
 from backend.database.models.binary_millionaire import BinaryMillionaireMember
+from backend.services.exchange_rate_service import ExchangeRateService
 from backend.utils.concurrency import verify_transaction_pin
 from typing import List, Optional
 from pydantic import BaseModel
@@ -105,13 +106,14 @@ def purchase_upgrade(
         
     cost_cop = target_pkg["price_cop"] - current_pkg["price_cop"]
     pv_diff = target_pkg["pv"] - current_pkg["pv"]
+    exchange_rate = ExchangeRateService.get_internal_rate(db)
     
     # 1. Handle External Payment (Create reserved order WITHOUT upgrading or paying commissions yet)
     if data.payment_method == "external":
         from backend.database.models.product import Product
         new_order = Order(
             user_id=current_user.id,
-            total_usd=round(cost_cop / 4500.0, 2),
+            total_usd=round(cost_cop / exchange_rate, 2),
             total_cop=cost_cop,
             total_pv=pv_diff,
             status="reservado",
@@ -133,7 +135,7 @@ def purchase_upgrade(
                 product_id=upgrade_prod.id,
                 product_name=f"Upgrade: {current_pkg['name']} -> {target_pkg['name']}",
                 quantity=1,
-                subtotal_usd=round(cost_cop / 4500.0, 2),
+                subtotal_usd=round(cost_cop / exchange_rate, 2),
                 subtotal_cop=cost_cop,
                 subtotal_pv=pv_diff,
             ))
@@ -148,8 +150,7 @@ def purchase_upgrade(
 
     # 2. Handle Wallet Payment
     verify_transaction_pin(db, current_user, data.pin, action_label="el avance de paquete con billetera")
-    EXCHANGE_RATE = 4000
-    cost_usd = cost_cop / EXCHANGE_RATE
+    cost_usd = cost_cop / exchange_rate
     if (current_user.available_balance or 0) < cost_usd:
         raise HTTPException(status_code=400, detail="Insufficient wallet balance")
     current_user.available_balance -= cost_usd
@@ -159,7 +160,7 @@ def purchase_upgrade(
         from backend.database.models.product import Product
         new_order = Order(
             user_id=current_user.id,
-            total_usd=cost_cop / 4000,
+            total_usd=round(cost_cop / exchange_rate, 2),
             total_cop=cost_cop,
             total_pv=pv_diff,
             status="pendiente_envio",
@@ -180,7 +181,7 @@ def purchase_upgrade(
                 product_id=upgrade_prod.id,
                 product_name=f"Upgrade: {current_pkg['name']} -> {target_pkg['name']}",
                 quantity=1,
-                subtotal_usd=round(cost_cop / 4000.0, 2),
+                subtotal_usd=round(cost_cop / exchange_rate, 2),
                 subtotal_cop=cost_cop,
                 subtotal_pv=pv_diff,
             ))

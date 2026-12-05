@@ -20,6 +20,7 @@ from backend.routers.wallet_modules.common import (
     _verify_cron_or_admin,
     execute_user_release_to_vault,
 )
+from backend.utils.timezone import now_bogota
 
 router = APIRouter()
 
@@ -417,7 +418,7 @@ def cron_process_releases(db: Session = Depends(get_db), _auth: bool = Depends(_
     y transferir automáticamente a Banco cuando el usuario tiene KYC y supera el mínimo ($11 USD).
     Bloquea cada usuario en orden ascendente de ID y confirma transacciones atómicas por usuario.
     """
-    today = datetime.now()
+    today = now_bogota()
     user_ids = [r[0] for r in db.query(User.id).order_by(User.id.asc()).all()]
 
     processed_count = 0

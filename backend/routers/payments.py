@@ -13,6 +13,7 @@ from backend.database.models.payment_transaction import PaymentTransaction
 from backend.database.models.order import Order
 from backend.database.models.order_item import OrderItem
 from backend.database.models.user import User
+from backend.services.exchange_rate_service import ExchangeRateService
 from backend.utils.payments import verify_signature, provider_event_id
 import requests
 import json
@@ -413,12 +414,14 @@ async def payments_webhook(request: Request, db: Session = Depends(get_db)):
                             active_credit.paid_via = "recharge_wompi"
                             db.add(active_credit)
 
+                            exchange_rate = ExchangeRateService.get_internal_rate(db)
                             excedente_cop = max(0.0, amount_cop - total_due_cop)
-                            excedente_usd = round(excedente_cop / 4500.0, 4)
+                            excedente_usd = round(excedente_cop / exchange_rate, 4)
                             user.available_balance = round((user.available_balance or 0.0) + excedente_usd, 4)
                             logger.info(f"Wompi wallet recharge settled credit #{active_credit.id} (${total_due_cop} COP). Added excess ${excedente_usd} USD to available_balance.")
                         else:
-                            amount_usd = round(amount_cop / 4500.0, 4)
+                            exchange_rate = ExchangeRateService.get_internal_rate(db)
+                            amount_usd = round(amount_cop / exchange_rate, 4)
                             user.available_balance = round((user.available_balance or 0.0) + amount_usd, 4)
                             logger.info(f"Wallet recharge successful for driver {user_id}. Added ${amount_usd} USD to available_balance.")
 

@@ -13,6 +13,7 @@ from backend.database.models.transport import Vehicle, Trip, TripStatus, Vehicle
 from backend.database.models.payment_transaction import PaymentTransaction
 from backend.utils.auth import get_current_user_object as get_current_user
 from backend.routers.transport_modules.common import logger
+from backend.services.exchange_rate_service import ExchangeRateService
 
 router = APIRouter()
 
@@ -20,7 +21,7 @@ router = APIRouter()
 @router.get("/driver-wallet")
 def get_driver_wallet_info(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     """ Returns current driver wallet balance (in USD and COP), active credit line, and recent movements """
-    EXCHANGE_RATE = 4500.0
+    EXCHANGE_RATE = ExchangeRateService.get_internal_rate(db)
     
     # 1. Escala de Confianza (+ $4.500 COP por ciclo pagado a tiempo, tope $77.000 COP)
     paid_credits_count = db.query(DriverCredit).filter(
@@ -364,7 +365,7 @@ def request_driver_credit(
     
     Tasa: 0.09% diario (mínimo 1 día). ¡Los primeros 3 días Gratis!
     """
-    EXCHANGE_RATE = 4500.0
+    EXCHANGE_RATE = ExchangeRateService.get_internal_rate(db)
     current_user = db.query(User).filter(User.id == current_user.id).with_for_update().first()
 
     # Verificar si ya tiene crédito activo pendiente
@@ -503,7 +504,7 @@ def pay_driver_credit(
     1. 'wallet_balance': Saldo disponible en Billetera de viajes.
     2. 'tei_bank': Saldo disponible en Banco TEI.
     """
-    EXCHANGE_RATE = 4500.0
+    EXCHANGE_RATE = ExchangeRateService.get_internal_rate(db)
     current_user = db.query(User).filter(User.id == current_user.id).with_for_update().first()
     active_credit = db.query(DriverCredit).filter(
         DriverCredit.driver_id == current_user.id,
@@ -587,7 +588,7 @@ def recharge_wallet_internal(
     1. Saldo Banco TEI (verified_balance)
     (Caja Fuerte solo opera como Línea de Crédito / Respaldo para preservar la retención tributaria).
     """
-    EXCHANGE_RATE = 4500.0
+    EXCHANGE_RATE = ExchangeRateService.get_internal_rate(db)
     current_user = db.query(User).filter(User.id == current_user.id).with_for_update().first()
     user_id = current_user.id
 
@@ -739,7 +740,7 @@ def transfer_driver_wallet_to_bank(
     Permite al conductor transferir fondos desde su Saldo Disponible para Viajes (available_balance)
     hacia su Saldo Banco TEI (verified_balance) de forma inmediata y sin costo.
     """
-    EXCHANGE_RATE = 4500.0
+    EXCHANGE_RATE = ExchangeRateService.get_internal_rate(db)
     if not payload.amount_cop or payload.amount_cop < 1000:
         raise HTTPException(
             status_code=400,
@@ -914,7 +915,7 @@ def withdraw_driver_wallet(
     2. Segunda Clave de Retiros (PIN de seguridad) configurada y validada con hash.
     3. Destino restringido exclusivamente a la cuenta bancaria certificada del titular.
     """
-    EXCHANGE_RATE = 4500.0
+    EXCHANGE_RATE = ExchangeRateService.get_internal_rate(db)
     MIN_WITHDRAW_COP = 49500.0  # $11.00 USD ($49.500 COP)
     current_user = db.query(User).filter(User.id == current_user.id).with_for_update().first()
 
@@ -1119,7 +1120,7 @@ def cancel_driver_withdrawal(
     if req.status != "pending":
         raise HTTPException(status_code=400, detail="Solo se pueden cancelar solicitudes de retiro en estado pendiente.")
 
-    EXCHANGE_RATE = 4500.0
+    EXCHANGE_RATE = ExchangeRateService.get_internal_rate(db)
     refund_usd = req.amount or 0.0
     current_user.available_balance = (current_user.available_balance or 0.0) + refund_usd
     req.status = "cancelled"
@@ -1143,7 +1144,7 @@ def revert_unverified_withdrawal(
     que haya quedado pendiente sin validación de Segunda Clave.
     """
     from ..database.models.withdrawal import WithdrawalRequest
-    EXCHANGE_RATE = 4500.0
+    EXCHANGE_RATE = ExchangeRateService.get_internal_rate(db)
     current_user = db.query(User).filter(User.id == current_user.id).with_for_update().first()
     pending_w = db.query(WithdrawalRequest).filter(
         WithdrawalRequest.user_id == current_user.id,

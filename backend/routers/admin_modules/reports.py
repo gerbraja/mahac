@@ -12,6 +12,8 @@ from backend.database.models.product import Product
 from backend.database.models.supplier import Supplier
 from backend.database.models.operating_expense import OperatingExpense
 from backend.routers.admin_modules.deps import get_current_admin_user, _get_period_range
+from backend.services.exchange_rate_service import ExchangeRateService
+from backend.utils.timezone import bogota_datetime_to_utc_naive, now_bogota
 
 router = APIRouter()
 
@@ -44,9 +46,9 @@ def get_reports_dashboard_stats_legacy(db: Session = Depends(get_db), current_us
     elif sales_this_month > 0:
         sales_growth = 100
         
-    # 2. Commissions (From User.total_earnings in USD -> COP approximated at 4000)
+    # 2. Commissions (From User.total_earnings in USD -> COP)
     total_commissions_usd = db.query(func.sum(User.total_earnings)).scalar() or 0.0
-    commissions_cop = float(total_commissions_usd) * 4000
+    commissions_cop = float(total_commissions_usd) * ExchangeRateService.get_internal_rate(db)
     
     payout_ratio = 0
     if gross_sales > 0:
@@ -131,7 +133,7 @@ def get_reports_dashboard_stats(period: str = "30d", country: str = None, db: Se
     spo = q_spo.scalar() or 0.0
 
     total_commissions_usd = float(uni) + float(bn) + float(spo)
-    total_commissions_cop = total_commissions_usd * 4500
+    total_commissions_cop = total_commissions_usd * ExchangeRateService.get_internal_rate(db)
 
     payout_ratio = 0
     if gross_sales > 0:
@@ -175,15 +177,19 @@ def get_income_vs_commissions(period: str = "30d", country: str = None, db: Sess
     from backend.database.models.sponsorship import SponsorshipCommission
 
     paid_statuses = ["pagado", "paid", "shipped", "delivered", "completado", "reservado", "en_preparacion"]
-    now = datetime.utcnow()
+    now_co = now_bogota()
+    now_utc = datetime.utcnow()
+    exchange_rate = ExchangeRateService.get_internal_rate(db)
     results = []
 
     for i in range(6):
-        month_start = (now.replace(day=1) - timedelta(days=i * 30)).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        cur_month = now_co.replace(day=1) - relativedelta(months=i)
+        month_start = bogota_datetime_to_utc_naive(cur_month.year, cur_month.month, 1, 0, 0, 0)
         if i == 0:
-            month_end = now
+            month_end = now_utc
         else:
-            month_end = (month_start.replace(day=28) + timedelta(days=4)).replace(day=1)
+            next_month = cur_month + relativedelta(months=1)
+            month_end = bogota_datetime_to_utc_naive(next_month.year, next_month.month, 1, 0, 0, 0)
 
         q_ventas = db.query(func.sum(Order.total_cop)).filter(Order.status.in_(paid_statuses), Order.created_at >= month_start, Order.created_at < month_end)
         q_uni = db.query(func.sum(UnilevelCommission.commission_amount)).filter(UnilevelCommission.created_at >= month_start, UnilevelCommission.created_at < month_end)
@@ -200,10 +206,10 @@ def get_income_vs_commissions(period: str = "30d", country: str = None, db: Sess
         uni = q_uni.scalar() or 0.0
         bn = q_bn.scalar() or 0.0
         spo = q_spo.scalar() or 0.0
-        comisiones = (float(uni) + float(bn) + float(spo)) * 4500
+        comisiones = (float(uni) + float(bn) + float(spo)) * exchange_rate
 
         results.append({
-            "name": month_start.strftime("%b %Y"),
+            "name": cur_month.strftime("%b %Y"),
             "ventas": float(ventas),
             "comisiones": comisiones
         })
@@ -339,12 +345,13 @@ def get_country_stats(country: str = "Todos", db: Session = Depends(get_db), cur
     uni_c = q_unilevel.scalar() or 0.0
     bin_c = q_binary.scalar() or 0.0
     spo_c = q_sponsorship.scalar() or 0.0
+    exchange_rate = ExchangeRateService.get_internal_rate(db)
     total_paid_commusd = float(uni_c) + float(bin_c) + float(spo_c)
-    total_paid_commcop = total_paid_commusd * 4500  # Tasa actualizada: $4,500 COP por USD
+    total_paid_commcop = total_paid_commusd * exchange_rate
     
     # Unpaid (in USD)
     unpaid_usd = q_withdrawals.scalar() or 0.0
-    unpaid_cop = float(unpaid_usd) * 4500  # Tasa actualizada: $4,500 COP por USD
+    unpaid_cop = float(unpaid_usd) * exchange_rate
 
     return {
         "metrics": {
@@ -486,8 +493,8 @@ def get_withholding_taxes_report(
     from backend.database.models.compliance_record import ComplianceRecord
     from sqlalchemy import extract
 
-    USD_COP_RATE = 4500.0
-    current_year = datetime.now().year
+    USD_COP_RATE = ExchangeRateService.get_internal_rate(db)
+    current_year = now_bogota().year
     selected_year = year or current_year
 
     query = db.query(

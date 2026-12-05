@@ -69,7 +69,8 @@ const TransferModal = ({ isOpen, onClose, onTransferSuccess, balance }) => {
             const res = await api.post('/api/wallet/transfer', {
                 recipient_identifier: targetUser.username,
                 amount: parsedAmount,
-                pin: pin
+                pin: pin,
+                source_wallet: 'bank'
             });
             setSuccessMsg(res.data?.message || "¡Transferencia enviada con éxito!");
             setTimeout(() => {

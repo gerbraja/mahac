@@ -13,6 +13,7 @@ from backend.database.connection import get_db
 from backend.database.models.user import User
 from backend.database.models.merchant import Merchant, MerchantCredit
 from backend.database.models.physical_transaction import PhysicalTransaction
+from backend.services.exchange_rate_service import ExchangeRateService
 from backend.utils.email_service import send_physical_sale_confirmation_email
 from backend.utils.auth import SECRET_KEY, ALGORITHM, get_current_user
 
@@ -336,10 +337,11 @@ def create_billing_order(
         raise HTTPException(status_code=400, detail="Comercio sin usuario asociado.")
         
     total_a_pagar = total_pending
+    exchange_rate = ExchangeRateService.get_internal_rate(db)
     
     new_order = Order(
         user_id=merchant.user_id,
-        total_usd=round(total_a_pagar / 4500.0, 2),
+        total_usd=round(total_a_pagar / exchange_rate, 2),
         total_cop=total_a_pagar,
         total_pv=0,
         status="pendiente",
@@ -355,7 +357,7 @@ def create_billing_order(
         product_id=product.id,
         product_name=product.name,
         quantity=1,
-        subtotal_usd=round(total_a_pagar / 4500.0, 2),
+        subtotal_usd=round(total_a_pagar / exchange_rate, 2),
         subtotal_cop=total_a_pagar,
         subtotal_pv=0
     )
@@ -754,7 +756,7 @@ def get_merchant_credit_status(
     db: Session = Depends(get_db),
     merchant: Merchant = Depends(get_current_merchant)
 ):
-    EXCHANGE_RATE = 4500.0
+    EXCHANGE_RATE = ExchangeRateService.get_internal_rate(db)
     BASE_CUPO_COP = 38000.0
     MAX_CUPO_COP = 97000.0
     CONFIDENCE_STEP_COP = 9000.0  # +2 USD TEI (+ $9.000 COP) por ciclo pagado a tiempo
@@ -894,7 +896,7 @@ def request_merchant_credit(
     db: Session = Depends(get_db),
     merchant: Merchant = Depends(get_current_merchant)
 ):
-    EXCHANGE_RATE = 4500.0
+    EXCHANGE_RATE = ExchangeRateService.get_internal_rate(db)
     BASE_CUPO_COP = 38000.0
     MAX_CUPO_COP = 97000.0
     CONFIDENCE_STEP_COP = 9000.0
@@ -1013,7 +1015,7 @@ def pay_merchant_credit(
     db: Session = Depends(get_db),
     merchant: Merchant = Depends(get_current_merchant)
 ):
-    EXCHANGE_RATE = 4500.0
+    EXCHANGE_RATE = ExchangeRateService.get_internal_rate(db)
     active_credit = db.query(MerchantCredit).filter(
         MerchantCredit.merchant_id == merchant.id,
         MerchantCredit.status == "active"

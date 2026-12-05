@@ -14,6 +14,7 @@ from backend.database.models.media_file import MediaFile  # noqa: F401
 from backend.database.models.monthly_fiscal_closing import MonthlyFiscalClosing  # noqa: F401
 from backend.database.models.monthly_closing_run import MonthlyClosingRun  # noqa: F401
 from backend.database.models.wallet import WalletHistory  # noqa: F401
+from backend.database.models.exchange_rate import ExchangeRateConfig  # noqa: F401
 
 
 SCHEMA_STATEMENTS = [
@@ -112,6 +113,15 @@ SCHEMA_STATEMENTS = [
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )""",
     "CREATE INDEX IF NOT EXISTS ix_wallet_history_user_id ON wallet_history(user_id)",
+    """CREATE TABLE IF NOT EXISTS exchange_rate_configs (
+        id SERIAL PRIMARY KEY,
+        rate_key VARCHAR(50) NOT NULL UNIQUE,
+        rate_value FLOAT NOT NULL,
+        source VARCHAR(50) NOT NULL DEFAULT 'default',
+        updated_by_user_id INTEGER REFERENCES users(id),
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )""",
+    "CREATE INDEX IF NOT EXISTS ix_exchange_rate_configs_rate_key ON exchange_rate_configs(rate_key)",
 ]
 
 

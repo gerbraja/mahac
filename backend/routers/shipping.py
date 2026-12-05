@@ -4,6 +4,7 @@ from typing import List, Optional
 from sqlalchemy.orm import Session
 from backend.database.connection import get_db
 from backend.database.models.product import Product
+from backend.services.exchange_rate_service import ExchangeRateService
 from backend.services.shipping_service import calcular_flete_interrapidisimo
 
 router = APIRouter()
@@ -33,13 +34,14 @@ def calculate_shipping(req: ShippingRequest, db: Session = Depends(get_db)):
         raise HTTPException(status_code=400, detail="Cantidad máxima por cotización excedida (máximo 1000 unidades).")
 
     productos_en_carrito = []
+    exchange_rate = ExchangeRateService.get_internal_rate(db)
     
     for item in req.items:
         prod = db.query(Product).filter(Product.id == item.product_id).first()
         if not prod:
             continue
             
-        precio = prod.price_local if prod.price_local else (prod.price_usd * 4000) # Fallback conversión
+        precio = prod.price_local if prod.price_local else (prod.price_usd * exchange_rate) # Fallback conversión
         
         productos_en_carrito.append({
             "peso_g": (prod.weight_grams or 500) * item.quantity,

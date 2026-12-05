@@ -12,6 +12,7 @@ from backend.mlm.services.unilevel_service import calculate_unilevel_commissions
 from backend.mlm.services.activation_service import process_activation
 from backend.mlm.services.binary_millionaire_service import register_in_millionaire, distribute_millionaire_commissions
 from backend.mlm.services.pool_service import accumulate_global_pool
+from backend.services.exchange_rate_service import ExchangeRateService
 from backend.services.siigo_service import emit_invoice as emit_siigo_invoice
 from backend.services.shipping_service import generar_guia_interrapidisimo
 from backend.services.notification_service import notify_order_event
@@ -107,7 +108,8 @@ def process_post_payment_commissions(db: Session, user_id: int, total_pv: int, i
         
         amount_usd = 0.0
         if total_cop > 0:
-             amount_usd = float(total_cop) / 3800.0 
+             exchange_rate = ExchangeRateService.get_internal_rate(db)
+             amount_usd = float(total_cop) / exchange_rate
         elif total_pv > 0:
              # Fallback: if no COP price recorded, assume PV has some value?
              # For now, only track real money sales via total_cop

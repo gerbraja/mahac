@@ -16,6 +16,7 @@ from backend.database.models.qualified_rank import QualifiedRank, UserQualifiedR
 from backend.database.models.unilevel import UnilevelCommission, UnilevelMember
 from backend.database.models.user import User
 from backend.utils.concurrency import lock_users_ordered
+from backend.utils.timezone import bogota_datetime_to_utc_naive, now_bogota
 
 
 class ClosingAlreadyExecutedError(Exception):
@@ -36,12 +37,15 @@ def _resolve_period_bounds(period: Optional[str] = None) -> tuple[str, datetime,
         if not (1 <= month <= 12):
             raise ValueError(f"Mes inválido en periodo '{period}'.")
     else:
-        now = datetime.utcnow()
-        year, month = now.year, now.month
+        now_co = now_bogota()
+        year, month = now_co.year, now_co.month
 
     period_str = f"{year:04d}-{month:02d}"
-    start_dt = datetime(year, month, 1)
-    end_dt = datetime(year + 1, 1, 1) if month == 12 else datetime(year, month + 1, 1)
+    start_dt = bogota_datetime_to_utc_naive(year, month, 1, 0, 0, 0)
+    if month == 12:
+        end_dt = bogota_datetime_to_utc_naive(year + 1, 1, 1, 0, 0, 0)
+    else:
+        end_dt = bogota_datetime_to_utc_naive(year, month + 1, 1, 0, 0, 0)
     return period_str, start_dt, end_dt
 
 

@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta
 from fastapi import Depends, HTTPException, status
 from backend.utils.auth import get_current_user_object
+from backend.utils.timezone import bogota_datetime_to_utc_naive, now_bogota
 from backend.database.models.user import User
 
 
@@ -23,20 +24,20 @@ def get_superadmin_user(current_user: User = Depends(get_current_admin_user)):
 
 
 def _get_period_range(period: str):
-    """Returns (start_dt, end_dt) for the given period string."""
-    
-    now = datetime.utcnow()
+    """Returns naive UTC (start_dt, end_dt) aligned with America/Bogota calendar boundaries."""
+    now_co = now_bogota()
+    end = datetime.utcnow()
     if period == "this_month":
-        start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-        end = now
+        start = bogota_datetime_to_utc_naive(now_co.year, now_co.month, 1, 0, 0, 0)
     elif period == "last_month":
-        first_this = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-        end = first_this
-        start = (first_this - timedelta(days=1)).replace(day=1)
+        first_this_utc = bogota_datetime_to_utc_naive(now_co.year, now_co.month, 1, 0, 0, 0)
+        end = first_this_utc
+        if now_co.month == 1:
+            start = bogota_datetime_to_utc_naive(now_co.year - 1, 12, 1, 0, 0, 0)
+        else:
+            start = bogota_datetime_to_utc_naive(now_co.year, now_co.month - 1, 1, 0, 0, 0)
     elif period == "this_year":
-        start = now.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
-        end = now
+        start = bogota_datetime_to_utc_naive(now_co.year, 1, 1, 0, 0, 0)
     else:  # default: "30d"
-        end = now
-        start = now - timedelta(days=30)
+        start = end - timedelta(days=30)
     return start, end

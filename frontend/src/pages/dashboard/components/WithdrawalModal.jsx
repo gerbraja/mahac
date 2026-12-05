@@ -1,26 +1,26 @@
 import React, { useState, useEffect } from 'react';
 import { api } from '../../../api/api';
 
-const COP_RATE = 4500;
+const DEFAULT_COP_RATE = 4500;
 const MIN_WITHDRAW_USD = 11.0;
 const MIN_TRANSFER_USD = 3.0;
 const MAX_DAILY_TRANSFER_USD = 600.0; // $2.700.000 COP
 
-const calculateSystemFeeUsd = (amountUsd) => {
+const calculateSystemFeeUsd = (amountUsd, rate = DEFAULT_COP_RATE) => {
     const val = parseFloat(amountUsd);
     if (!val || isNaN(val) || val <= 0) return 0.0;
-    const cop = Math.round(val * COP_RATE);
+    const cop = Math.round(val * (rate || DEFAULT_COP_RATE));
     if (cop > 2000000) return 2.20;
     if (cop > 1200000) return 1.10;
     if (cop > 200000) return 0.50;
     return 0.0;
 };
 
-const calculateMaxUsableUsd = (availableUsd, capUsd = Infinity) => {
+const calculateMaxUsableUsd = (availableUsd, capUsd = Infinity, rate = DEFAULT_COP_RATE) => {
     const bal = Math.max(0, Number(availableUsd) || 0);
     if (bal <= 0) return 0;
     let candidate = Math.min(bal, capUsd);
-    const feeAtCandidate = calculateSystemFeeUsd(candidate);
+    const feeAtCandidate = calculateSystemFeeUsd(candidate, rate);
     if ( Number((candidate + feeAtCandidate).toFixed(2)) <= Number(bal.toFixed(2)) ) {
         return Math.floor(candidate * 100) / 100;
     }
@@ -43,12 +43,15 @@ const WithdrawalModal = ({ onClose, onWithdrawSuccess, initialTab = 'withdraw' }
     const [successMsg, setSuccessMsg] = useState(null);
 
     // P2P Transfer states (Transferencia entre usuarios TEI)
+    const [transferSource, setTransferSource] = useState('bank'); // 'bank' | 'consumption'
     const [transferStep, setTransferStep] = useState(1);
     const [recipientQuery, setRecipientQuery] = useState('');
     const [targetUser, setTargetUser] = useState(null);
     const [transferAmount, setTransferAmount] = useState('');
     const [transferPin, setTransferPin] = useState('');
     const [lookingUp, setLookingUp] = useState(false);
+
+    const copRate = Number(status?.exchange_rate_cop) || DEFAULT_COP_RATE;
 
     useEffect(() => {
         fetchStatus();
@@ -59,6 +62,9 @@ const WithdrawalModal = ({ onClose, onWithdrawSuccess, initialTab = 'withdraw' }
             const res = await api.get('/api/wallet/release-status');
             setStatus(res.data);
             setKycVerified(res.data.kyc_verified);
+            if (!res.data.kyc_verified) {
+                setTransferSource('consumption');
+            }
 
             if (res.data.verified_bank_name && res.data.verified_bank_account_number) {
                 const infoStr = `Banco: ${res.data.verified_bank_name} | Cuenta: ${res.data.verified_bank_account_type || 'Ahorros'} No. ${res.data.verified_bank_account_number}`;
@@ -105,7 +111,7 @@ const WithdrawalModal = ({ onClose, onWithdrawSuccess, initialTab = 'withdraw' }
             return;
         }
         if (parsedAmount < MIN_WITHDRAW_USD) {
-            setError(`El monto mínimo para retirar a Banco Personal es de $${MIN_WITHDRAW_USD.toFixed(2)} USD ($${(MIN_WITHDRAW_USD * COP_RATE).toLocaleString('es-CO')} COP).`);
+            setError(`El monto mínimo para retirar a Banco Personal es de $${MIN_WITHDRAW_USD.toFixed(2)} USD ($${Math.round(MIN_WITHDRAW_USD * copRate).toLocaleString('es-CO')} COP).`);
             return;
         }
 
@@ -156,18 +162,24 @@ const WithdrawalModal = ({ onClose, onWithdrawSuccess, initialTab = 'withdraw' }
             setError("Ingresa un monto válido para transferir.");
             return;
         }
+        if (transferSource === 'bank' && !kycVerified) {
+            setError("Para transferir saldo de Banco (retirable) debes tener tu KYC aprobado. Selecciona 'Disponible → Bolsa de Fidelización' para envíos de consumo.");
+            return;
+        }
         if (parsedTransfer < MIN_TRANSFER_USD) {
-            setError(`El monto mínimo para transferencia entre usuarios de la plataforma es de $${MIN_TRANSFER_USD.toFixed(2)} USD ($${(MIN_TRANSFER_USD * COP_RATE).toLocaleString('es-CO')} COP).`);
+            setError(`El monto mínimo para transferencia entre usuarios de la plataforma es de $${MIN_TRANSFER_USD.toFixed(2)} USD ($${Math.round(MIN_TRANSFER_USD * copRate).toLocaleString('es-CO')} COP).`);
             return;
         }
         if (parsedTransfer > MAX_DAILY_TRANSFER_USD) {
-            setError(`El límite máximo diario para transferencias entre usuarios es de $${MAX_DAILY_TRANSFER_USD.toFixed(2)} USD ($2.700.000 COP).`);
+            setError(`El límite máximo diario para transferencias entre usuarios es de $${MAX_DAILY_TRANSFER_USD.toFixed(2)} USD ($${Math.round(MAX_DAILY_TRANSFER_USD * copRate).toLocaleString('es-CO')} COP).`);
             return;
         }
 
-        const fee = calculateSystemFeeUsd(parsedTransfer);
+        const fee = calculateSystemFeeUsd(parsedTransfer, copRate);
         const totalNeeded = Number((parsedTransfer + fee).toFixed(2));
-        const avail = Number(status?.transferable_balance ?? status?.bank_balance ?? 0);
+        const bankBal = Number(status?.transferable_balance ?? status?.verified_balance ?? status?.bank_balance ?? 0);
+        const consumptionBal = Number(status?.consumption_transferable_balance ?? status?.available_balance ?? 0);
+        const avail = transferSource === 'bank' ? bankBal : consumptionBal;
         if (totalNeeded > avail) {
             setError(`Saldo insuficiente para cubrir el monto ($${parsedTransfer.toFixed(2)} USD) más la tarifa de uso del sistema (+$${fee.toFixed(2)} USD). Total requerido: $${totalNeeded.toFixed(2)} USD.`);
             return;
@@ -178,7 +190,8 @@ const WithdrawalModal = ({ onClose, onWithdrawSuccess, initialTab = 'withdraw' }
             const res = await api.post('/api/wallet/transfer', {
                 recipient_identifier: targetUser.username,
                 amount: parsedTransfer,
-                pin: transferPin
+                pin: transferPin,
+                source_wallet: transferSource
             });
             setSuccessMsg(res.data?.message || `¡Transferencia de $${parsedTransfer.toFixed(2)} USD a @${targetUser.username} completada con éxito!`);
             setTransferAmount('');
@@ -207,27 +220,29 @@ const WithdrawalModal = ({ onClose, onWithdrawSuccess, initialTab = 'withdraw' }
     }
 
     const bankBalance = Number(status?.bank_balance ?? status?.verified_balance ?? 0);
-    const transferableBalance = Number(status?.transferable_balance ?? bankBalance ?? 0);
+    const consumptionBalance = Number(status?.consumption_transferable_balance ?? status?.available_balance ?? 0);
+    const transferableBalance = transferSource === 'bank' ? bankBalance : consumptionBalance;
     const remainingDailyTransferUsd = Number(status?.remaining_daily_transfer_usd ?? MAX_DAILY_TRANSFER_USD);
-    const maxWithdrawNetUsd = calculateMaxUsableUsd(bankBalance);
-    const maxTransferNetUsd = calculateMaxUsableUsd(transferableBalance, remainingDailyTransferUsd);
+    const maxWithdrawNetUsd = calculateMaxUsableUsd(bankBalance, Infinity, copRate);
+    const maxTransferNetUsd = calculateMaxUsableUsd(transferableBalance, remainingDailyTransferUsd, copRate);
 
     const canRelease = kycVerified && (status?.available_to_release || 0) > 0;
     const canWithdraw = kycVerified && bankBalance >= MIN_WITHDRAW_USD;
-    const canTransfer = transferableBalance >= MIN_TRANSFER_USD && remainingDailyTransferUsd >= MIN_TRANSFER_USD;
+    const bankTransferBlockedByKyc = transferSource === 'bank' && !kycVerified;
+    const canTransfer = !bankTransferBlockedByKyc && transferableBalance >= MIN_TRANSFER_USD && remainingDailyTransferUsd >= MIN_TRANSFER_USD;
 
     const parsedWithdrawAmount = amount && !isNaN(parseFloat(amount)) ? parseFloat(amount) : 0;
-    const withdrawFeeUsd = calculateSystemFeeUsd(parsedWithdrawAmount);
+    const withdrawFeeUsd = calculateSystemFeeUsd(parsedWithdrawAmount, copRate);
     const withdrawTotalDeductUsd = Number((parsedWithdrawAmount + withdrawFeeUsd).toFixed(2));
     const withdrawCopEquivalent = parsedWithdrawAmount > 0
-        ? Math.round(parsedWithdrawAmount * COP_RATE)
+        ? Math.round(parsedWithdrawAmount * copRate)
         : 0;
 
     const parsedTransferAmount = transferAmount && !isNaN(parseFloat(transferAmount)) ? parseFloat(transferAmount) : 0;
-    const transferFeeUsd = calculateSystemFeeUsd(parsedTransferAmount);
+    const transferFeeUsd = calculateSystemFeeUsd(parsedTransferAmount, copRate);
     const transferTotalDeductUsd = Number((parsedTransferAmount + transferFeeUsd).toFixed(2));
     const transferCopEquivalent = parsedTransferAmount > 0
-        ? Math.round(parsedTransferAmount * COP_RATE)
+        ? Math.round(parsedTransferAmount * copRate)
         : 0;
 
     return (
@@ -335,7 +350,7 @@ const WithdrawalModal = ({ onClose, onWithdrawSuccess, initialTab = 'withdraw' }
                                         ${bankBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} <span className="text-sm font-normal">USD</span>
                                     </p>
                                     <p className="text-xs font-bold text-yellow-700 bg-yellow-100 border border-yellow-300 px-3 py-0.5 rounded-full inline-block mt-1">
-                                        🇨🇴 ≈ ${(bankBalance * COP_RATE).toLocaleString('es-CO', { maximumFractionDigits: 0 })} COP
+                                        🇨🇴 ≈ ${(bankBalance * copRate).toLocaleString('es-CO', { maximumFractionDigits: 0 })} COP
                                     </p>
                                 </div>
 
@@ -405,7 +420,7 @@ const WithdrawalModal = ({ onClose, onWithdrawSuccess, initialTab = 'withdraw' }
                                             <span>Tarifa de uso del sistema:</span>
                                             <span className={`font-bold ${withdrawFeeUsd > 0 ? 'text-amber-700' : 'text-emerald-700'}`}>
                                                 {withdrawFeeUsd > 0
-                                                    ? `+$${withdrawFeeUsd.toFixed(2)} USD ($${Math.round(withdrawFeeUsd * COP_RATE).toLocaleString('es-CO')} COP)`
+                                                    ? `+$${withdrawFeeUsd.toFixed(2)} USD ($${Math.round(withdrawFeeUsd * copRate).toLocaleString('es-CO')} COP)`
                                                     : '$0.00 USD (Gratis hasta $200.000 COP)'}
                                             </span>
                                         </div>
@@ -413,7 +428,7 @@ const WithdrawalModal = ({ onClose, onWithdrawSuccess, initialTab = 'withdraw' }
                                             <div className="flex justify-between items-center pt-1 border-t border-slate-200 font-bold text-slate-900">
                                                 <span>Total a descontar de Banco TEI:</span>
                                                 <span>
-                                                    ${withdrawTotalDeductUsd.toFixed(2)} USD (${Math.round(withdrawTotalDeductUsd * COP_RATE).toLocaleString('es-CO')} COP)
+                                                    ${withdrawTotalDeductUsd.toFixed(2)} USD (${Math.round(withdrawTotalDeductUsd * copRate).toLocaleString('es-CO')} COP)
                                                 </span>
                                             </div>
                                         )}
@@ -485,29 +500,84 @@ const WithdrawalModal = ({ onClose, onWithdrawSuccess, initialTab = 'withdraw' }
                         </div>
                     )}
 
-                    {/* TAB 2: TRANSFERENCIA ENTRE USUARIOS DE LA PLATAFORMA (DESDE $3 USD / $13.500 COP HASTA $600 USD / $2.700.000 COP DIARIO) */}
+                    {/* TAB 2: TRANSFERENCIA ENTRE USUARIOS DE LA PLATAFORMA (BANCO RETIRABLE CON KYC O CONSUMO A BOLSA DE FIDELIZACIÓN) */}
                     {activeTab === 'transfer' && !status?.is_pin_locked && (
                         <div>
+                            {/* Selector de Origen / Destino Tributario */}
+                            <div className="grid grid-cols-2 gap-2 mb-3">
+                                <button
+                                    type="button"
+                                    disabled={!kycVerified}
+                                    onClick={() => {
+                                        setTransferSource('bank');
+                                        setTransferAmount('');
+                                        setError(null);
+                                    }}
+                                    className={`p-2.5 rounded-xl border text-left transition ${
+                                        transferSource === 'bank'
+                                            ? 'border-purple-600 bg-purple-50 text-purple-900 ring-1 ring-purple-500'
+                                            : !kycVerified
+                                            ? 'border-gray-200 bg-gray-100 text-gray-400 cursor-not-allowed'
+                                            : 'border-gray-200 bg-white text-gray-700 hover:bg-gray-50'
+                                    }`}
+                                >
+                                    <div className="text-xs font-bold flex items-center justify-between">
+                                        <span>🏦 Banco TEI</span>
+                                        {!kycVerified && <span className="text-[10px] text-orange-600">Requiere KYC</span>}
+                                    </div>
+                                    <div className="text-[11px] font-semibold mt-0.5">${bankBalance.toFixed(2)} USD</div>
+                                    <div className="text-[10px] text-gray-500 leading-tight mt-0.5">Destinatario recibe en Banco TEI</div>
+                                </button>
+
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setTransferSource('consumption');
+                                        setTransferAmount('');
+                                        setError(null);
+                                    }}
+                                    className={`p-2.5 rounded-xl border text-left transition ${
+                                        transferSource === 'consumption'
+                                            ? 'border-indigo-600 bg-indigo-50 text-indigo-900 ring-1 ring-indigo-500'
+                                            : 'border-gray-200 bg-white text-gray-700 hover:bg-gray-50'
+                                    }`}
+                                >
+                                    <div className="text-xs font-bold">🛍️ Saldo Disponible</div>
+                                    <div className="text-[11px] font-semibold mt-0.5">${consumptionBalance.toFixed(2)} USD</div>
+                                    <div className="text-[10px] text-gray-500 leading-tight mt-0.5">Destinatario recibe en Bolsa Fidelización</div>
+                                </button>
+                            </div>
+
                             <div className="bg-gradient-to-r from-purple-50 to-indigo-50 p-4 rounded-xl border border-purple-200 mb-4 text-center">
-                                <p className="text-gray-500 text-xs uppercase font-semibold">Saldo Disponible para Transferir</p>
+                                <p className="text-gray-500 text-xs uppercase font-semibold">
+                                    {transferSource === 'bank'
+                                        ? 'Saldo Disponible en Banco TEI (Transferible a Banco)'
+                                        : 'Saldo Disponible para Consumo (Bolsa de Fidelización)'}
+                                </p>
                                 <p className="text-3xl font-extrabold text-purple-700 mt-1">
                                     ${transferableBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} <span className="text-sm font-normal">USD</span>
                                 </p>
                                 <p className="text-xs font-bold text-purple-800 bg-purple-100 border border-purple-300 px-3 py-0.5 rounded-full inline-block mt-1">
-                                    🇨🇴 ≈ ${(transferableBalance * COP_RATE).toLocaleString('es-CO', { maximumFractionDigits: 0 })} COP
+                                    🇨🇴 ≈ ${(transferableBalance * copRate).toLocaleString('es-CO', { maximumFractionDigits: 0 })} COP
                                 </p>
                                 <div className="mt-2 pt-2 border-t border-purple-200/70 flex justify-between items-center text-[11px] text-purple-900">
-                                    <span>Tope máx. diario: <strong>$600 USD ($2.700.000 COP)</strong></span>
+                                    <span>Tope máx. diario: <strong>$600 USD (${Math.round(MAX_DAILY_TRANSFER_USD * copRate).toLocaleString('es-CO')} COP)</strong></span>
                                     <span>Cupo hoy: <strong>${remainingDailyTransferUsd.toFixed(2)} USD</strong></span>
                                 </div>
                             </div>
 
                             <div className="mb-4 p-3 rounded-xl border border-purple-200 bg-purple-50/60 text-xs text-purple-900 flex items-start gap-2">
-                                <span className="text-base flex-shrink-0">🤝</span>
+                                <span className="text-base flex-shrink-0">{transferSource === 'bank' ? '🏦' : '🛍️'}</span>
                                 <div className="leading-tight">
-                                    <span className="font-bold">Transferencia Interna entre Usuarios TEI:</span>
+                                    <span className="font-bold">
+                                        {transferSource === 'bank'
+                                            ? 'Transferencia Bancaria Interna TEI:'
+                                            : 'Transferencia para Consumo en TEI:'}
+                                    </span>
                                     <p className="text-purple-800 mt-0.5">
-                                        Envía desde <strong>$3.00 USD ($13.500 COP)</strong> hasta <strong>$600.00 USD ($2.700.000 COP) diarios</strong>, validando siempre con tu <strong>Segunda Clave de Transacciones</strong>.
+                                        {transferSource === 'bank'
+                                            ? 'Saldo ya verificado por KYC y con retenciones aplicadas. El destinatario lo recibe directamente en su Banco TEI.'
+                                            : 'Saldo sin retenciones bancarias: se acredita exclusivamente en la Bolsa de Fidelización del destinatario para compras en tienda TEI.'}
                                     </p>
                                 </div>
                             </div>
@@ -608,7 +678,7 @@ const WithdrawalModal = ({ onClose, onWithdrawSuccess, initialTab = 'withdraw' }
                                                 <span>Tarifa de uso del sistema (a cargo de quien transfiere):</span>
                                                 <span className={`font-bold ${transferFeeUsd > 0 ? 'text-amber-700' : 'text-emerald-700'}`}>
                                                     {transferFeeUsd > 0
-                                                        ? `+$${transferFeeUsd.toFixed(2)} USD ($${Math.round(transferFeeUsd * COP_RATE).toLocaleString('es-CO')} COP)`
+                                                        ? `+$${transferFeeUsd.toFixed(2)} USD ($${Math.round(transferFeeUsd * copRate).toLocaleString('es-CO')} COP)`
                                                         : '$0.00 USD (Gratis hasta $200.000 COP)'}
                                                 </span>
                                             </div>
@@ -616,7 +686,7 @@ const WithdrawalModal = ({ onClose, onWithdrawSuccess, initialTab = 'withdraw' }
                                                 <div className="flex justify-between items-center pt-1 border-t border-purple-200 font-bold text-purple-950">
                                                     <span>Total a descontar de tu saldo:</span>
                                                     <span>
-                                                        ${transferTotalDeductUsd.toFixed(2)} USD (${Math.round(transferTotalDeductUsd * COP_RATE).toLocaleString('es-CO')} COP)
+                                                        ${transferTotalDeductUsd.toFixed(2)} USD (${Math.round(transferTotalDeductUsd * copRate).toLocaleString('es-CO')} COP)
                                                     </span>
                                                 </div>
                                             )}

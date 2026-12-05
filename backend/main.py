@@ -287,6 +287,10 @@ print("DEBUG: [MAIN] Importing media router...", flush=True)
 from backend.routers import media as media_router
 app.include_router(media_router.router, prefix="/api")
 
+print("DEBUG: [MAIN] Importing exchange_rates router...", flush=True)
+from backend.routers import exchange_rates as exchange_rates_router
+app.include_router(exchange_rates_router.router)
+
 print("DEBUG: [MAIN] All routers imported. Startup complete.", flush=True)
 
 # ========================================================

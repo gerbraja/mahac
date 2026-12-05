@@ -2,6 +2,9 @@ import asyncio
 import calendar
 from datetime import datetime, timedelta
 
+from backend.services.exchange_rate_service import ExchangeRateService, MARKET_TRM_KEY
+from backend.utils.timezone import now_bogota
+
 
 async def auto_sync_trm_task():
     # Wait 5 seconds so app startup completes cleanly first
@@ -54,6 +57,13 @@ async def auto_sync_trm_task():
                     },
                     synchronize_session=False,
                 )
+            )
+            ExchangeRateService.set_rate(
+                db,
+                MARKET_TRM_KEY,
+                trm_value,
+                source="auto_sync",
+                commit=False,
             )
             db.commit()
             print(
@@ -123,7 +133,7 @@ async def auto_monthly_fiscal_closing_task():
     await asyncio.sleep(15)
     while True:
         try:
-            now_co = datetime.utcnow() - timedelta(hours=5)
+            now_co = now_bogota()
             last_day_of_month = calendar.monthrange(now_co.year, now_co.month)[1]
             if now_co.day == last_day_of_month and now_co.hour >= 23:
                 print(

@@ -8,8 +8,9 @@ from backend.database.models.physical_transaction import PhysicalTransaction
 from backend.database.models.unilevel import UnilevelMember, UnilevelCommission
 from backend.database.models.binary import BinaryCommission
 from backend.database.models.binary_millionaire import BinaryMillionaireMember
+from backend.services.exchange_rate_service import DEFAULT_INTERNAL_TEI_RATE, ExchangeRateService
 
-EXCHANGE_RATE = 4500.0
+EXCHANGE_RATE = DEFAULT_INTERNAL_TEI_RATE
 WOMPI_GATEWAY_PCT = float(os.getenv("WOMPI_FEE_PCT", "0.0265"))
 
 # Porcentajes de la Torta del Remanente (Total = 91.5% para la Comunidad de Consumidores / 8.5% Ganancia Bruta TEI)
@@ -110,15 +111,16 @@ def distribute_physical_commissions(
 
     # Si el monto viene en COP (> 100), convertir a USD tras descontar pasarela promedio (2.65%)
     # Si por alguna razón ya viniera en USD (<= 100), mantener en USD.
+    exchange_rate = ExchangeRateService.get_internal_rate(db)
     if gross_comm_cop > 100.0:
         remanente_cop = gross_comm_cop * (1.0 - WOMPI_GATEWAY_PCT) if apply_gateway_deduction else gross_comm_cop
-        pie_usd = remanente_cop / EXCHANGE_RATE
+        pie_usd = remanente_cop / exchange_rate
     else:
         remanente_usd = gross_comm_cop * (1.0 - WOMPI_GATEWAY_PCT) if apply_gateway_deduction else gross_comm_cop
         pie_usd = remanente_usd
 
     sale_cop = float(getattr(transaction, "sale_amount", 0.0) or gross_comm_cop)
-    sale_usd = sale_cop / EXCHANGE_RATE if sale_cop > 100.0 else sale_cop
+    sale_usd = sale_cop / exchange_rate if sale_cop > 100.0 else sale_cop
 
     buyer = db.query(User).filter(User.id == transaction.user_id).with_for_update().first()
     if not buyer:

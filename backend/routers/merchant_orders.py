@@ -12,6 +12,7 @@ from backend.database.connection import get_db
 from backend.database.models.merchant import Merchant
 from backend.database.models.merchant_order import MerchantOrder, MerchantOrderStatus
 from backend.database.models.user import User
+from backend.services.exchange_rate_service import ExchangeRateService
 from backend.utils.auth import get_current_user, get_current_user_optional
 from backend.utils.concurrency import lock_users_ordered
 from backend.routers.merchants import get_current_merchant
@@ -169,17 +170,17 @@ def cron_release_escrow(
     )
     
     released_count = 0
+    exchange_rate = ExchangeRateService.get_internal_rate(db)
     
     for order in orders_to_release:
         if order.payment_mode in ("escrow", "loyalty_bag") and order.merchant and order.merchant.user_id:
             locked_users = lock_users_ordered(db, [order.user_id, order.merchant.user_id])
             merchant_user = locked_users.get(order.merchant.user_id)
             if merchant_user:
-                EXCHANGE_RATE = 4500.0
                 total_cop = order.total_amount_cop + order.shipping_cost_cop
                 commission_cop = order.commission_amount_cop
                 merchant_share_cop = total_cop - commission_cop
-                merchant_share_usd = merchant_share_cop / EXCHANGE_RATE
+                merchant_share_usd = merchant_share_cop / exchange_rate
                 
                 merchant_user.available_balance = round((merchant_user.available_balance or 0.0) + merchant_share_usd, 4)
                 

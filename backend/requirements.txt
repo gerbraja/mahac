@@ -22,3 +22,4 @@ python-dateutil>=2.9.0
 google-cloud-storage>=3.7.0
 google-crc32c>=1.5.0
 pypdf
+tzdata>=2024.1
