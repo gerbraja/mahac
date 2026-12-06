@@ -1,6 +1,7 @@
 from sqlalchemy import Column, Integer, Float, ForeignKey, String, DateTime, func
 from sqlalchemy.orm import relationship
 from backend.database.connection import Base
+from backend.utils.money import MoneyNumeric
 
 
 class UnilevelMember(Base):
@@ -20,8 +21,8 @@ class UnilevelCommission(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, nullable=False)
-    sale_amount = Column(Float, nullable=False)
-    commission_amount = Column(Float, nullable=False)
+    sale_amount = Column(MoneyNumeric(), nullable=False)
+    commission_amount = Column(MoneyNumeric(), nullable=False)
     level = Column(Integer, nullable=False)
     type = Column(String(50), default="unilevel")  # 'unilevel' or 'matching'
     created_at = Column(DateTime, server_default=func.now())

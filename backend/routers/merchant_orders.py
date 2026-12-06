@@ -13,8 +13,10 @@ from backend.database.models.merchant import Merchant
 from backend.database.models.merchant_order import MerchantOrder, MerchantOrderStatus
 from backend.database.models.user import User
 from backend.services.exchange_rate_service import ExchangeRateService
+from backend.services.wallet_ledger_service import LedgerLeg, WalletLedgerService
 from backend.utils.auth import get_current_user, get_current_user_optional
 from backend.utils.concurrency import lock_users_ordered
+from backend.utils.money import ZERO, to_decimal
 from backend.routers.merchants import get_current_merchant
 
 logger = logging.getLogger(__name__)
@@ -177,13 +179,56 @@ def cron_release_escrow(
             locked_users = lock_users_ordered(db, [order.user_id, order.merchant.user_id])
             merchant_user = locked_users.get(order.merchant.user_id)
             if merchant_user:
-                total_cop = order.total_amount_cop + order.shipping_cost_cop
-                commission_cop = order.commission_amount_cop
-                merchant_share_cop = total_cop - commission_cop
-                merchant_share_usd = merchant_share_cop / exchange_rate
-                
-                merchant_user.available_balance = round((merchant_user.available_balance or 0.0) + merchant_share_usd, 4)
-                
+                total_cop_dec = to_decimal(order.total_amount_cop) + to_decimal(order.shipping_cost_cop)
+                commission_cop_dec = to_decimal(order.commission_amount_cop)
+                merchant_share_cop_dec = to_decimal(total_cop_dec - commission_cop_dec)
+                rate_dec = to_decimal(exchange_rate)
+                merchant_share_usd_dec = to_decimal(merchant_share_cop_dec / rate_dec)
+                commission_usd_dec = (
+                    to_decimal(commission_cop_dec / rate_dec)
+                    if commission_cop_dec > ZERO
+                    else ZERO
+                )
+                escrow_out_dec = to_decimal(merchant_share_usd_dec + commission_usd_dec)
+                merchant_share_usd = float(merchant_share_usd_dec)
+
+                if escrow_out_dec > ZERO:
+                    legs = []
+                    if merchant_share_usd_dec > ZERO:
+                        legs.append(
+                            LedgerLeg(
+                                account_code="user_available",
+                                signed_amount=merchant_share_usd_dec,
+                                user=merchant_user,
+                                description=f"Liberación Escrow Pedido #{order.id}",
+                            )
+                        )
+                    if commission_usd_dec > ZERO:
+                        legs.append(
+                            LedgerLeg(
+                                account_code="system_fees",
+                                signed_amount=commission_usd_dec,
+                                description=f"Comisión TEI Pedido #{order.id}",
+                            )
+                        )
+                    legs.append(
+                        LedgerLeg(
+                            account_code="system_escrow",
+                            signed_amount=-escrow_out_dec,
+                            description=f"Descarga Escrow Pedido #{order.id}",
+                        )
+                    )
+                    if len(legs) >= 2:
+                        WalletLedgerService.post_journal(
+                            db,
+                            event_type="store_escrow_release",
+                            legs=legs,
+                            reference_type="merchant_order",
+                            reference_id=str(order.id),
+                            idempotency_key=f"merchant_order_release:{order.id}",
+                            description=f"Liberación Escrow Pedido Comercio #{order.id}",
+                        )
+
                 from backend.database.models.wallet import WalletHistory
                 db.add(WalletHistory(
                     user_id=merchant_user.id,
@@ -192,9 +237,9 @@ def cron_release_escrow(
                     description=f"Liberación Escrow Pedido #{order.id}",
                     reference_id=str(order.id)
                 ))
-                
+
                 # MLM (Sólo si hay comisión real de TEI)
-                if commission_cop > 0:
+                if float(commission_cop_dec) > 0:
                     try:
                         from backend.database.models.physical_transaction import PhysicalTransaction
                         from backend.mlm.services.physical_commission_service import distribute_physical_commissions

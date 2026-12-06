@@ -4,6 +4,7 @@ from jose import jwt, JWTError
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from datetime import datetime, timedelta
+from decimal import Decimal
 from pydantic import BaseModel
 from backend.database.connection import get_db
 from backend.utils.auth import get_current_user
@@ -15,7 +16,9 @@ from backend.routers.wallet_modules.common import (
     _find_target_user_by_identifier,
 )
 from backend.services.exchange_rate_service import ExchangeRateService
+from backend.services.wallet_ledger_service import LedgerLeg, WalletLedgerService
 from backend.utils.concurrency import lock_users_ordered, verify_transaction_pin
+from backend.utils.money import ZERO, to_cents, to_decimal
 from backend.utils.rate_limit import limiter
 
 router = APIRouter()
@@ -129,13 +132,16 @@ def process_wallet_transfer(
             )
         )
 
-    system_fee_usd = _calculate_system_usage_fee_usd(req_amount, exchange_rate=exchange_rate)
-    total_to_deduct = round(data.amount + system_fee_usd, 4)
-    total_required_rounded = round(req_amount + system_fee_usd, 2)
+    system_fee_dec = to_decimal(_calculate_system_usage_fee_usd(req_amount, exchange_rate=exchange_rate))
+    system_fee_usd = float(system_fee_dec)
+    credit_dec = to_decimal(data.amount)
+    total_to_deduct_dec = to_decimal(credit_dec + system_fee_dec)
+    total_required_rounded = float(to_cents(to_cents(req_amount) + system_fee_dec))
 
     if source_wallet == "bank":
-        sender_verified = round(sender.verified_balance or 0.0, 4)
-        if round(sender_verified, 2) < total_required_rounded:
+        sender_bal_dec = to_decimal(sender.verified_balance or 0)
+        sender_verified = float(sender_bal_dec)
+        if to_cents(sender_bal_dec) < to_cents(total_required_rounded):
             if system_fee_usd > 0:
                 raise HTTPException(
                     status_code=400,
@@ -149,17 +155,16 @@ def process_wallet_transfer(
                 status_code=400,
                 detail=f"Saldo insuficiente en Banco TEI para transferir. Tienes ${sender_verified:.2f} USD disponible."
             )
-
-        actual_deduct = min(total_to_deduct, sender_verified)
-        sender.verified_balance = max(0.0, round(sender_verified - actual_deduct, 4))
-        target_user.verified_balance = round((target_user.verified_balance or 0.0) + data.amount, 4)
+        sender_acct = "user_verified"
+        target_acct = "user_verified"
         tx_type = "p2p"
+        event_type = "p2p_transfer"
         destination_wallet = "verified_balance"
-        new_sender_balance = sender.verified_balance
         dest_label = "Banco TEI"
     else:
-        sender_available = round(sender.available_balance or 0.0, 4)
-        if round(sender_available, 2) < total_required_rounded:
+        sender_bal_dec = to_decimal(sender.available_balance or 0)
+        sender_available = float(sender_bal_dec)
+        if to_cents(sender_bal_dec) < to_cents(total_required_rounded):
             if system_fee_usd > 0:
                 raise HTTPException(
                     status_code=400,
@@ -173,24 +178,67 @@ def process_wallet_transfer(
                 status_code=400,
                 detail=f"Saldo insuficiente en Disponible para transferir a Bolsa de Fidelización. Tienes ${sender_available:.2f} USD disponible."
             )
-
-        actual_deduct = min(total_to_deduct, sender_available)
-        sender.available_balance = max(0.0, round(sender_available - actual_deduct, 4))
-        target_user.purchase_balance = round((target_user.purchase_balance or 0.0) + data.amount, 4)
+        sender_acct = "user_available"
+        target_acct = "user_purchase"
         tx_type = "p2p_consumption"
+        event_type = "p2p_consumption"
         destination_wallet = "purchase_balance"
-        new_sender_balance = sender.available_balance
         dest_label = "Bolsa de Fidelización"
 
-    # Record transfer
+    actual_deduct_dec = min(total_to_deduct_dec, sender_bal_dec)
+    if actual_deduct_dec >= credit_dec:
+        effective_credit_dec = credit_dec
+        effective_fee_dec = to_decimal(actual_deduct_dec - credit_dec)
+    else:
+        effective_credit_dec = actual_deduct_dec
+        effective_fee_dec = ZERO
+
+    # Record transfer first to get its ID for ledger traceability
     transfer_record = WalletTransfer(
         sender_id=sender.id,
         recipient_id=target_user.id,
-        amount=round(data.amount, 2),
+        amount=float(to_cents(data.amount)),
         status="completed",
         transfer_type=tx_type
     )
     db.add(transfer_record)
+    db.flush()
+
+    legs = [
+        LedgerLeg(
+            account_code=sender_acct,
+            signed_amount=-actual_deduct_dec,
+            user=sender,
+            description=f"Transferencia P2P #{transfer_record.id} a @{target_user.username}",
+        ),
+        LedgerLeg(
+            account_code=target_acct,
+            signed_amount=effective_credit_dec,
+            user=target_user,
+            description=f"Recepción P2P #{transfer_record.id} desde @{sender.username}",
+        ),
+    ]
+    if effective_fee_dec > ZERO:
+        legs.append(
+            LedgerLeg(
+                account_code="system_fees",
+                signed_amount=effective_fee_dec,
+                description=f"Tarifa uso sistema transferencia #{transfer_record.id}",
+            )
+        )
+
+    WalletLedgerService.post_journal(
+        db,
+        event_type=event_type,
+        legs=legs,
+        reference_type="wallet_transfer",
+        reference_id=str(transfer_record.id),
+        idempotency_key=f"wallet_transfer:{transfer_record.id}",
+        description=f"Transferencia {tx_type} @{sender.username} -> @{target_user.username}",
+        actor_user_id=sender.id,
+    )
+
+    new_sender_balance = sender.verified_balance if source_wallet == "bank" else sender.available_balance
     db.commit()
     db.refresh(transfer_record)
 
@@ -381,18 +429,52 @@ def approve_pos_request(
     if not merchant_user:
         raise HTTPException(status_code=404, detail="Comercio no encontrado.")
 
-    if (customer.available_balance or 0.0) < req.amount:
+    gross_dec = to_decimal(req.amount)
+    if to_decimal(customer.available_balance or 0) < gross_dec:
         raise HTTPException(status_code=400, detail="Saldo insuficiente.")
 
     merchant_profile = db.query(Merchant).filter(Merchant.user_id == req.merchant_id).first()
 
     commission_margin = getattr(merchant_profile, 'commission_margin', 20.0) if merchant_profile else 20.0
-    tei_commission = req.amount * (commission_margin / 100.0)
-    net_amount = req.amount - tei_commission
+    tei_commission_dec = to_decimal(gross_dec * to_decimal(commission_margin) / Decimal("100"))
+    net_amount_dec = to_decimal(gross_dec - tei_commission_dec)
 
-    # Update balances under row locks
-    customer.available_balance = round((customer.available_balance or 0.0) - req.amount, 4)
-    merchant_user.available_balance = round((merchant_user.available_balance or 0.0) + net_amount, 4)
+    legs = [
+        LedgerLeg(
+            account_code="user_available",
+            signed_amount=-gross_dec,
+            user=customer,
+            description=f"Pago POS #{req.id} a comercio",
+        )
+    ]
+    if net_amount_dec > ZERO:
+        legs.append(
+            LedgerLeg(
+                account_code="user_available",
+                signed_amount=net_amount_dec,
+                user=merchant_user,
+                description=f"Ingreso neto POS #{req.id}",
+            )
+        )
+    if tei_commission_dec > ZERO:
+        legs.append(
+            LedgerLeg(
+                account_code="system_fees",
+                signed_amount=tei_commission_dec,
+                description=f"Comisión TEI por pago POS #{req.id}",
+            )
+        )
+
+    WalletLedgerService.post_journal(
+        db,
+        event_type="pos_payment",
+        legs=legs,
+        reference_type="payment_request",
+        reference_id=str(req.id),
+        idempotency_key=f"pos_approve:{req.id}",
+        description=f"Aprobación pago POS #{req.id}",
+        actor_user_id=customer.id,
+    )
 
     req.status = "approved"
 
@@ -400,7 +482,7 @@ def approve_pos_request(
     transfer_record = WalletTransfer(
         sender_id=customer.id,
         recipient_id=merchant_user.id,
-        amount=req.amount,
+        amount=float(gross_dec),
         status="completed",
         transfer_type="pos_payment"
     )

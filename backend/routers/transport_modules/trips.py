@@ -19,6 +19,8 @@ from backend.utils.auth import get_current_user_object as get_current_user
 from backend.utils.concurrency import lock_users_ordered
 from backend.routers.transport_modules.common import _get_commission_rate, get_firebase_db, logger
 from backend.services.exchange_rate_service import ExchangeRateService
+from backend.services.wallet_ledger_service import LedgerLeg, WalletLedgerService
+from backend.utils.money import ZERO, to_decimal
 
 router = APIRouter()
 
@@ -662,14 +664,58 @@ def finish_trip(trip_id: int, db: Session = Depends(get_db), current_user: User 
 
     if is_digital and driver:
         # Acreditación de Ganancia Neta a la Billetera del Conductor (tanto Banco TEI como Bolsa Fidelización TEI son efectivo disponible para el taxista/conductor)
-        prev_driver_usd = driver.available_balance or 0.0
+        prev_driver_usd = float(to_decimal(driver.available_balance or 0))
         prev_driver_cop = round(prev_driver_usd * EXCHANGE_RATE)
-        
-        net_usd = driver_net_earnings / EXCHANGE_RATE
-        driver.available_balance = prev_driver_usd + net_usd
-        driver.total_earnings = (driver.total_earnings or 0.0) + net_usd
-        driver.monthly_earnings = (driver.monthly_earnings or 0.0) + net_usd
-        
+
+        rate_dec = to_decimal(EXCHANGE_RATE)
+        net_usd_dec = to_decimal(to_decimal(driver_net_earnings) / rate_dec)
+        fee_usd_dec = (
+            to_decimal(to_decimal(platform_fee) / rate_dec)
+            if platform_fee > 0
+            else ZERO
+        )
+        escrow_out_dec = to_decimal(net_usd_dec + fee_usd_dec)
+
+        if escrow_out_dec > ZERO:
+            legs = []
+            if net_usd_dec > ZERO:
+                legs.append(
+                    LedgerLeg(
+                        account_code="user_available",
+                        signed_amount=net_usd_dec,
+                        user=driver,
+                        description=f"Pago neto viaje TEI RIDE #{trip.id}",
+                    )
+                )
+            if fee_usd_dec > ZERO:
+                legs.append(
+                    LedgerLeg(
+                        account_code="system_fees",
+                        signed_amount=fee_usd_dec,
+                        description=f"Comisión plataforma viaje #{trip.id}",
+                    )
+                )
+            legs.append(
+                LedgerLeg(
+                    account_code="system_escrow",
+                    signed_amount=-escrow_out_dec,
+                    description=f"Liquidación custodia viaje #{trip.id}",
+                )
+            )
+            if len(legs) >= 2:
+                WalletLedgerService.post_journal(
+                    db,
+                    event_type="ride_driver_settlement",
+                    legs=legs,
+                    reference_type="trip",
+                    reference_id=str(trip.id),
+                    idempotency_key=f"trip_settlement:{trip.id}",
+                    description=f"Liquidación digital viaje TEI RIDE #{trip.id}",
+                )
+
+        driver.total_earnings = float(to_decimal(driver.total_earnings or 0) + net_usd_dec)
+        driver.monthly_earnings = float(to_decimal(driver.monthly_earnings or 0) + net_usd_dec)
+
         new_driver_usd = driver.available_balance
         new_driver_cop = round(new_driver_usd * EXCHANGE_RATE)
             

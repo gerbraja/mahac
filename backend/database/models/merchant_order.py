@@ -1,8 +1,9 @@
-from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, Enum
+from sqlalchemy import Column, Integer, String, DateTime, ForeignKey, Enum
 from sqlalchemy.orm import relationship
 from datetime import datetime
 import enum
 from ..connection import Base
+from backend.utils.money import MoneyNumeric
 
 
 class MerchantOrderStatus(str, enum.Enum):
@@ -31,13 +32,13 @@ class MerchantOrder(Base):
     
     # Costos y Modo de Pago
     payment_mode = Column(String(50), default="escrow") # "escrow" (Mode B) or "direct_cod" (Mode A)
-    total_amount_cop = Column(Float, nullable=False, default=0.0) # Total del valor de los productos
-    shipping_cost_cop = Column(Float, nullable=False, default=0.0) # Costo de envío 
-    commission_amount_cop = Column(Float, nullable=False, default=0.0) # Comisión de TEI
+    total_amount_cop = Column(MoneyNumeric(), nullable=False, default=0.0) # Total del valor de los productos
+    shipping_cost_cop = Column(MoneyNumeric(), nullable=False, default=0.0) # Costo de envío 
+    commission_amount_cop = Column(MoneyNumeric(), nullable=False, default=0.0) # Comisión de TEI
     
     # Montos en COD o Escrow
-    guarantee_amount_cop = Column(Float, default=0.0) # Garantía retenida (si aplica)
-    pending_cash_amount_cop = Column(Float, default=0.0) # Saldo a pagar contra entrega en efectivo (Mode A)
+    guarantee_amount_cop = Column(MoneyNumeric(), default=0.0) # Garantía retenida (si aplica)
+    pending_cash_amount_cop = Column(MoneyNumeric(), default=0.0) # Saldo a pagar contra entrega en efectivo (Mode A)
     
     # Estado
     status = Column(Enum(MerchantOrderStatus), default=MerchantOrderStatus.escrow_funded)
@@ -66,7 +67,7 @@ class MerchantOrderItem(Base):
     product_id = Column(Integer, ForeignKey("merchant_products.id"), nullable=False)
     
     quantity = Column(Integer, nullable=False, default=1)
-    unit_price_cop = Column(Float, nullable=False)
+    unit_price_cop = Column(MoneyNumeric(), nullable=False)
     options_selected = Column(String(500), nullable=True) # Ej: {"Talla": "M"}
     
     order = relationship("MerchantOrder", back_populates="items")

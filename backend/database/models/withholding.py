@@ -1,6 +1,7 @@
 from sqlalchemy import Column, Integer, String, Float, Boolean, DateTime
 from sqlalchemy.sql import func
 from backend.database.connection import Base
+from backend.utils.money import MoneyNumeric
 
 
 class WithholdingTaxConfig(Base):
@@ -34,12 +35,12 @@ class WithholdingRecord(Base):
     fiscal_year = Column(Integer, nullable=False)          # e.g. 2026
     release_type = Column(String(30), nullable=False)      # "matrix" | "millionaire" | "general"
 
-    gross_amount = Column(Float, nullable=False)           # Before any deductions
+    gross_amount = Column(MoneyNumeric(), nullable=False)           # Before any deductions
     retefuente_pct = Column(Float, default=0.0)
-    retefuente_amount = Column(Float, default=0.0)
+    retefuente_amount = Column(MoneyNumeric(), default=0.0)
     reteica_pct = Column(Float, default=0.0)
-    reteica_amount = Column(Float, default=0.0)
-    total_withheld = Column(Float, default=0.0)            # retefuente + reteica
-    net_amount = Column(Float, nullable=False)             # What goes to bank_balance
+    reteica_amount = Column(MoneyNumeric(), default=0.0)
+    total_withheld = Column(MoneyNumeric(), default=0.0)            # retefuente + reteica
+    net_amount = Column(MoneyNumeric(), nullable=False)             # What goes to bank_balance
 
     created_at = Column(DateTime(timezone=True), server_default=func.now())

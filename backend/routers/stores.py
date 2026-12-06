@@ -10,6 +10,8 @@ from backend.database.models.merchant_product import MerchantProduct
 from backend.database.models.merchant_order import MerchantOrder, MerchantOrderItem, MerchantOrderStatus
 from backend.database.models.user import User
 from backend.services.exchange_rate_service import ExchangeRateService
+from backend.services.wallet_ledger_service import LedgerLeg, WalletLedgerService
+from backend.utils.money import ZERO, to_decimal
 from backend.utils.auth import get_current_user
 from backend.utils.concurrency import lock_users_ordered, verify_transaction_pin
 
@@ -160,12 +162,13 @@ def store_checkout(store_slug: str, data: StoreCheckoutRequest, db: Session = De
     shipping_cost = 15000.0
     total_cop = total_amount_cop + shipping_cost
     EXCHANGE_RATE = ExchangeRateService.get_internal_rate(db)
-    total_usd = total_cop / EXCHANGE_RATE
-    commission_usd = commission_amount / EXCHANGE_RATE
+    total_usd_dec = to_decimal(total_cop / EXCHANGE_RATE)
+    commission_usd_dec = to_decimal(commission_amount / EXCHANGE_RATE)
+    total_usd = float(total_usd_dec)
 
-    if total_amount_cop <= 0 or total_usd <= 0:
+    if total_amount_cop <= 0 or total_usd_dec <= ZERO:
         raise HTTPException(status_code=400, detail="El monto total de la orden es inválido.")
-    
+
     order = MerchantOrder(
         user_id=buyer.id,
         merchant_id=store.id,
@@ -177,56 +180,101 @@ def store_checkout(store_slug: str, data: StoreCheckoutRequest, db: Session = De
 
     if data.payment_mode in ["escrow", "loyalty_bag"]:
         # MODO B: Comprador paga el 100% con saldo TEI o Bolsa de Fidelización TEI (Escrow)
-        loyalty_bal = float(buyer.purchase_balance or 0.0)
-        verified_bal = float(buyer.verified_balance or 0.0)
-        avail_bal = float(buyer.available_balance or 0.0)
+        loyalty_dec = to_decimal(buyer.purchase_balance or 0)
+        verified_dec = to_decimal(buyer.verified_balance or 0)
+        avail_dec = to_decimal(buyer.available_balance or 0)
+        loyalty_bal = float(loyalty_dec)
 
         if data.payment_mode == "loyalty_bag":
-            if loyalty_bal < total_usd:
+            if loyalty_dec < total_usd_dec:
                 raise HTTPException(
                     status_code=402,
                     detail=f"Saldo insuficiente en Bolsa de Fidelización TEI. Requieres ${total_cop:,.0f} COP (${total_usd:.2f} USD) y tienes ${loyalty_bal*EXCHANGE_RATE:,.0f} COP (${loyalty_bal:.2f} USD)."
                 )
-            buyer.purchase_balance = round(loyalty_bal - total_usd, 4)
+            deduct_loyalty = total_usd_dec
+            deduct_verified = ZERO
+            deduct_avail = ZERO
         else:
-            total_usable = loyalty_bal + verified_bal + avail_bal
-            if total_usable < total_usd:
+            total_usable_dec = to_decimal(loyalty_dec + verified_dec + avail_dec)
+            if total_usable_dec < total_usd_dec:
                 raise HTTPException(
-                    status_code=402, 
+                    status_code=402,
                     detail=f"Saldo insuficiente para pago TEI. Requieres ${total_cop:,.0f} COP (aprox ${total_usd:.2f} USD)."
                 )
             # Descontar priorizando Bolsa Fidelización -> Banco TEI -> Disponible
-            rem = total_usd
-            if loyalty_bal >= rem:
-                buyer.purchase_balance = round(loyalty_bal - rem, 4)
-                rem = 0.0
-            else:
-                rem = round(rem - loyalty_bal, 4)
-                buyer.purchase_balance = 0.0
-                if verified_bal >= rem:
-                    buyer.verified_balance = round(verified_bal - rem, 4)
-                    rem = 0.0
-                else:
-                    rem = round(rem - verified_bal, 4)
-                    buyer.verified_balance = 0.0
-                    buyer.available_balance = max(0.0, round(avail_bal - rem, 4))
+            rem = total_usd_dec
+            deduct_loyalty = min(loyalty_dec, rem)
+            rem = to_decimal(rem - deduct_loyalty)
+            deduct_verified = min(verified_dec, rem)
+            rem = to_decimal(rem - deduct_verified)
+            deduct_avail = min(avail_dec, rem)
 
         order.status = MerchantOrderStatus.escrow_funded
-        
+        db.add(order)
+        db.flush()
+
+        total_debited = to_decimal(deduct_loyalty + deduct_verified + deduct_avail)
+        legs = []
+        if deduct_loyalty > ZERO:
+            legs.append(
+                LedgerLeg(
+                    account_code="user_purchase",
+                    signed_amount=-deduct_loyalty,
+                    user=buyer,
+                    description=f"Checkout Tienda {store.name} #{order.id} (Bolsa Fidelización)",
+                )
+            )
+        if deduct_verified > ZERO:
+            legs.append(
+                LedgerLeg(
+                    account_code="user_verified",
+                    signed_amount=-deduct_verified,
+                    user=buyer,
+                    description=f"Checkout Tienda {store.name} #{order.id} (Banco TEI)",
+                )
+            )
+        if deduct_avail > ZERO:
+            legs.append(
+                LedgerLeg(
+                    account_code="user_available",
+                    signed_amount=-deduct_avail,
+                    user=buyer,
+                    description=f"Checkout Tienda {store.name} #{order.id} (Disponible)",
+                )
+            )
+        if total_debited > ZERO:
+            legs.append(
+                LedgerLeg(
+                    account_code="system_escrow",
+                    signed_amount=total_debited,
+                    description=f"Custodia Escrow Tienda {store.name} #{order.id}",
+                )
+            )
+            WalletLedgerService.post_journal(
+                db,
+                event_type="store_escrow_payment",
+                legs=legs,
+                reference_type="merchant_order",
+                reference_id=str(order.id),
+                idempotency_key=f"merchant_order_checkout:{order.id}",
+                description=f"Checkout Tienda {store.name} #{order.id}",
+                actor_user_id=buyer.id,
+            )
+
         # Log del descuento al comprador
         from backend.database.models.wallet import WalletHistory
         db.add(WalletHistory(
             user_id=buyer.id,
-            amount=-total_usd,
+            amount=-float(total_debited),
             transaction_type="purchase",
             description=f"Compra en Tienda Aliada {store.name} ({'Bolsa Fidelización TEI' if data.payment_mode == 'loyalty_bag' else 'Custodia TEI'})",
             reference_id="virtual_store_order"
         ))
-        
+
     else:
         # MODO A: Contra Entrega (Acuerdo Directo). TEI descuenta comisión al vendedor.
         store_user = locked_users.get(store.user_id) if store.user_id else None
-        if not store_user or (store_user.available_balance or 0.0) < commission_usd:
+        if not store_user or to_decimal(store_user.available_balance or 0) < commission_usd_dec:
             # Revert stock decrements before suspending merchant store
             db.rollback()
             merchant_row = db.query(Merchant).filter(Merchant.id == store.id).with_for_update().first()
@@ -237,23 +285,36 @@ def store_checkout(store_slug: str, data: StoreCheckoutRequest, db: Session = De
                 status_code=400,
                 detail="El comercio aliado no puede procesar esta orden en este momento (Suspensión de cuenta)."
             )
-            
-        store_user.available_balance = round((store_user.available_balance or 0.0) - commission_usd, 4)
+
         order.status = MerchantOrderStatus.direct_cod_created
         order.pending_cash_amount_cop = total_cop
-        
+        db.add(order)
+        db.flush()
+
+        if commission_usd_dec > ZERO:
+            WalletLedgerService.record_movement(
+                db,
+                user=store_user,
+                account_code="user_available",
+                delta=-commission_usd_dec,
+                event_type="store_cod_commission",
+                counterparty_account="system_fees",
+                reference_type="merchant_order",
+                reference_id=str(order.id),
+                idempotency_key=f"merchant_order_cod_fee:{order.id}",
+                description=f"Comisión por venta COD en Tienda {store.name} #{order.id}",
+                actor_user_id=buyer.id,
+            )
+
         # Log del descuento de comisión al comercio
         from backend.database.models.wallet import WalletHistory
         db.add(WalletHistory(
             user_id=store_user.id,
-            amount=-commission_usd,
+            amount=-float(commission_usd_dec),
             transaction_type="commission_fee",
             description=f"Comisión por venta COD en Tienda {store.name}",
             reference_id="virtual_store_commission"
         ))
-
-    db.add(order)
-    db.flush()
     
     for oi in order_items:
         oi.order_id = order.id

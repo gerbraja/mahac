@@ -1,6 +1,7 @@
 from sqlalchemy import Column, Integer, String, Float, Text, DateTime, func, ForeignKey
 from sqlalchemy.orm import relationship
 from backend.database.connection import Base
+from backend.utils.money import MoneyNumeric
 from backend.database.models.user import User
 from backend.database.models.pickup_point import PickupPoint
 
@@ -11,11 +12,11 @@ class Order(Base):
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True) # Modified for Guest Checkout
     guest_info = Column(Text, nullable=True) # Stores JSON {name, email, phone} for guests
-    total_usd = Column(Float, nullable=False, default=0.0)
-    total_cop = Column(Float, nullable=False, default=0.0)
-    total_pv = Column(Float, nullable=False, default=0.0)
-    shipping_cost_base = Column(Float, nullable=False, default=0.0)
-    shipping_tax_amount = Column(Float, nullable=False, default=0.0)
+    total_usd = Column(MoneyNumeric(), nullable=False, default=0.0)
+    total_cop = Column(MoneyNumeric(), nullable=False, default=0.0)
+    total_pv = Column(MoneyNumeric(), nullable=False, default=0.0)
+    shipping_cost_base = Column(MoneyNumeric(), nullable=False, default=0.0)
+    shipping_tax_amount = Column(MoneyNumeric(), nullable=False, default=0.0)
     shipping_address = Column(Text, nullable=True)
     # Estados: reservado, pendiente_envio, enviado, completado
     # Estados: reservado, pendiente_envio, enviado, completado, en_preparacion

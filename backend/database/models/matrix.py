@@ -1,6 +1,7 @@
 from sqlalchemy import Column, Integer, Float, ForeignKey, String, DateTime, func, Boolean
 from sqlalchemy.orm import relationship
 from backend.database.connection import Base
+from backend.utils.money import MoneyNumeric
 
 class MatrixMember(Base):
     __tablename__ = "matrix_members"
@@ -28,7 +29,7 @@ class MatrixCommission(Base):
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, nullable=False, index=True)
     matrix_id = Column(Integer, nullable=False)
-    amount = Column(Float, nullable=False)
+    amount = Column(MoneyNumeric(), nullable=False)
     reason = Column(String(100), nullable=True) # e.g. "level_bonus", "rank_bonus"
     level_from = Column(Integer, nullable=True) # Which level generated this (relative to user)
     

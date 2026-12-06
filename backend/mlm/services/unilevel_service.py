@@ -10,6 +10,8 @@ from sqlalchemy.orm import Session
 from backend.database.connection import get_db
 from backend.database.models.unilevel import UnilevelMember, UnilevelCommission
 from backend.database.models.user import User
+from backend.services.wallet_ledger_service import WalletLedgerService
+from backend.utils.money import ZERO, to_decimal
 
 # Default percentages by level (fractions)
 UNILEVEL_PERCENTAGES = {
@@ -55,18 +57,20 @@ def calculate_unilevel_commissions(db: Session, seller_id: int, sale_amount: flo
         # Traverse the upline up to max_levels
         while sponsor and level <= max_levels:
             percent = UNILEVEL_PERCENTAGES.get(level, 0)
-            commission_amount = sale_amount * percent
+            comm_dec = to_decimal(to_decimal(sale_amount) * to_decimal(percent))
+            commission_amount = float(comm_dec)
 
-            if commission_amount > 0:
+            if comm_dec > ZERO:
                 # 1. Create Unilevel Commission for the Upline (Beneficiary)
                 commission = UnilevelCommission(
                     user_id=sponsor.user_id,
-                    sale_amount=sale_amount,
+                    sale_amount=float(to_decimal(sale_amount)),
                     commission_amount=commission_amount,
                     level=level,
                     type="unilevel",
                 )
                 db.add(commission)
+                db.flush()
                 commissions.append(commission)
 
                 # Update Beneficiary Balance (Only if ACTIVE)
@@ -77,11 +81,26 @@ def calculate_unilevel_commissions(db: Session, seller_id: int, sale_amount: flo
                     is_active = False
                     if sponsor_user.active_until and sponsor_user.active_until >= datetime.utcnow():
                         is_active = True
-                        
+
                     if is_active:
-                        sponsor_user.available_balance = (sponsor_user.available_balance or 0.0) + commission_amount
-                        sponsor_user.monthly_earnings = (sponsor_user.monthly_earnings or 0.0) + commission_amount
-                        sponsor_user.total_earnings = (sponsor_user.total_earnings or 0.0) + commission_amount
+                        WalletLedgerService.record_movement(
+                            db,
+                            user=sponsor_user,
+                            account_code="user_available",
+                            delta=comm_dec,
+                            event_type="mlm_unilevel_commission",
+                            counterparty_account="system_treasury",
+                            reference_type="unilevel_commission",
+                            reference_id=str(commission.id),
+                            idempotency_key=f"unilevel_comm:{commission.id}",
+                            description=f"Comisión Unilevel Nivel {level}",
+                        )
+                        sponsor_user.monthly_earnings = float(
+                            to_decimal(sponsor_user.monthly_earnings or 0) + comm_dec
+                        )
+                        sponsor_user.total_earnings = float(
+                            to_decimal(sponsor_user.total_earnings or 0) + comm_dec
+                        )
                     else:
                         print(f"⚠️ Unilevel commission of {commission_amount} for User {sponsor_user.id} skipped (Expired Account)")
 

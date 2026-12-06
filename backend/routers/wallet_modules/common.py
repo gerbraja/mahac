@@ -1,11 +1,17 @@
 import os
 import hmac
 from datetime import datetime
+from decimal import Decimal
 from typing import Optional
 from fastapi import Depends, HTTPException, Request
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 from backend.utils.auth import get_current_user_optional, require_superadmin
+from backend.services.wallet_ledger_service import (
+    LedgerLeg,
+    WalletLedgerService,
+)
+from backend.utils.money import ZERO, to_cents, to_decimal
 from backend.database.models.user import User
 from backend.database.models.withholding import WithholdingTaxConfig, WithholdingRecord
 from backend.database.models.qualified_rank import UserQualifiedRank
@@ -41,15 +47,16 @@ COP_EXCHANGE_RATE = DEFAULT_INTERNAL_TEI_RATE
 
 def _apply_withholding(db: Session, user: User, gross_amount: float, release_type: str, today_year: int) -> float:
     """
-    Calculate and record withholding taxes (ReteFuente + ReteICA) for Colombian users.
-    Returns the net amount after deductions.
+    Calculate and record withholding taxes (ReteFuente + ReteICA) for Colombian users
+    using exact Decimal arithmetic. Returns the net amount after deductions.
     """
     country = (user.country or '').strip()
     city = (user.city or '').strip()
     is_colombia = 'colombia' in country.lower()
+    gross_dec = to_decimal(gross_amount)
 
-    if not is_colombia or gross_amount <= 0:
-        return gross_amount
+    if not is_colombia or gross_dec <= ZERO:
+        return float(gross_dec)
 
     # Try to find the user's approved KYC record with their custom tax profile
     from backend.database.models.compliance_record import ComplianceRecord
@@ -70,8 +77,9 @@ def _apply_withholding(db: Session, user: User, gross_amount: float, release_typ
             WithholdingTaxConfig.active == True
         ).first()
         retefuente_pct = retefuente_cfg.percentage if retefuente_cfg else 6.0
-        
-    retefuente_amount = round(gross_amount * retefuente_pct / 100, 4)
+
+    retefuente_pct_dec = to_decimal(retefuente_pct)
+    retefuente_amount_dec = to_decimal(gross_dec * retefuente_pct_dec / Decimal("100"))
 
     # 2. ReteICA (municipal — only if city matches a config or is set in approved KYC)
     reteica_pct = 0.0
@@ -88,11 +96,12 @@ def _apply_withholding(db: Session, user: User, gross_amount: float, release_typ
             ).first()
             if reteica_cfg:
                 reteica_pct = reteica_cfg.percentage
-                
-    reteica_amount = round(gross_amount * reteica_pct / 100, 4)
 
-    total_withheld = round(retefuente_amount + reteica_amount, 4)
-    net_amount = round(gross_amount - total_withheld, 4)
+    reteica_pct_dec = to_decimal(reteica_pct)
+    reteica_amount_dec = to_decimal(gross_dec * reteica_pct_dec / Decimal("100"))
+
+    total_withheld_dec = to_decimal(retefuente_amount_dec + reteica_amount_dec)
+    net_amount_dec = max(ZERO, to_decimal(gross_dec - total_withheld_dec))
 
     # Save record
     withholding_record = WithholdingRecord(
@@ -101,17 +110,17 @@ def _apply_withholding(db: Session, user: User, gross_amount: float, release_typ
         city=city or None,
         fiscal_year=today_year,
         release_type=release_type,
-        gross_amount=gross_amount,
-        retefuente_pct=retefuente_pct,
-        retefuente_amount=retefuente_amount,
-        reteica_pct=reteica_pct,
-        reteica_amount=reteica_amount,
-        total_withheld=total_withheld,
-        net_amount=net_amount
+        gross_amount=float(gross_dec),
+        retefuente_pct=float(retefuente_pct_dec),
+        retefuente_amount=float(retefuente_amount_dec),
+        reteica_pct=float(reteica_pct_dec),
+        reteica_amount=float(reteica_amount_dec),
+        total_withheld=float(total_withheld_dec),
+        net_amount=float(net_amount_dec),
     )
     db.add(withholding_record)
-    print(f"[WITHHOLDING] User {user.id} ({country}/{city}): gross={gross_amount:.4f} retefuente={retefuente_amount:.4f} ({retefuente_pct}%) reteica={reteica_amount:.4f} ({reteica_pct}%) net={net_amount:.4f}", flush=True)
-    return net_amount
+    print(f"[WITHHOLDING] User {user.id} ({country}/{city}): gross={gross_dec:.4f} retefuente={retefuente_amount_dec:.4f} ({retefuente_pct_dec}%) reteica={reteica_amount_dec:.4f} ({reteica_pct_dec}%) net={net_amount_dec:.4f}", flush=True)
+    return float(net_amount_dec)
 
 
 def _require_superadmin_debug_key(current_user: User, key: str) -> None:
@@ -325,38 +334,99 @@ def execute_user_release_to_vault(
 ) -> dict:
     """
     Atomically move eligible released commissions from available_balance into bank_balance
-    (and optionally into verified_balance with withholding taxes). Caller must hold FOR UPDATE lock
-    on `user` and manage transaction commit/rollback.
+    (and optionally into verified_balance with withholding taxes) via double-entry ledger.
+    Caller must hold FOR UPDATE lock on `user` and manage transaction commit/rollback.
     """
     rel = compute_pending_releases_for_user(db, user, now=now)
-    pending_matrix = rel["pending_matrix"]
-    pending_millionaire = rel["pending_millionaire"]
-    pending_general = rel["pending_general"]
-    released_total = rel["total_available_to_release"]
+    pending_matrix_dec = to_decimal(rel["pending_matrix"])
+    pending_millionaire_dec = to_decimal(rel["pending_millionaire"])
+    pending_general_dec = to_decimal(rel["pending_general"])
+    released_total_dec = to_decimal(pending_matrix_dec + pending_millionaire_dec + pending_general_dec)
 
-    if released_total > 0:
-        user.bank_balance = round((user.bank_balance or 0.0) + released_total, 4)
-        user.available_balance = max(0.0, round((user.available_balance or 0.0) - released_total, 4))
-        user.released_matrix = round((user.released_matrix or 0.0) + pending_matrix, 4)
-        user.released_millionaire = round((user.released_millionaire or 0.0) + pending_millionaire, 4)
-        user.released_general = round((user.released_general or 0.0) + pending_general, 4)
+    if released_total_dec > ZERO:
+        WalletLedgerService.post_journal(
+            db,
+            event_type="release_to_vault",
+            legs=[
+                LedgerLeg(
+                    account_code="user_available",
+                    signed_amount=-released_total_dec,
+                    user=user,
+                    description="Liberación de Disponible a Caja Fuerte",
+                ),
+                LedgerLeg(
+                    account_code="user_vault",
+                    signed_amount=released_total_dec,
+                    user=user,
+                    description="Ingreso a Caja Fuerte por liberación",
+                ),
+            ],
+            reference_type="user",
+            reference_id=str(user.id),
+            description="Liberación de comisiones a Caja Fuerte",
+            actor_user_id=user.id,
+        )
+        user.released_matrix = float(to_decimal(user.released_matrix or 0) + pending_matrix_dec)
+        user.released_millionaire = float(to_decimal(user.released_millionaire or 0) + pending_millionaire_dec)
+        user.released_general = float(to_decimal(user.released_general or 0) + pending_general_dec)
 
     auto_transferred = False
-    net_transferred = 0.0
-    if auto_transfer_to_bank and user.is_kyc_verified and round(user.bank_balance or 0.0, 2) >= BANK_TRANSFER_MINIMUM_USD:
-        gross = round(user.bank_balance or 0.0, 4)
-        net_transferred = _apply_withholding(db, user, gross, "vault_to_bank", rel["now"].year)
-        user.bank_balance = 0.0
-        user.verified_balance = round((user.verified_balance or 0.0) + net_transferred, 4)
+    net_transferred_dec = ZERO
+    vault_dec = to_decimal(user.bank_balance or 0)
+    if (
+        auto_transfer_to_bank
+        and user.is_kyc_verified
+        and to_cents(vault_dec) >= to_cents(BANK_TRANSFER_MINIMUM_USD)
+    ):
+        gross_dec = vault_dec
+        net_transferred_dec = to_decimal(
+            _apply_withholding(db, user, float(gross_dec), "vault_to_bank", rel["now"].year)
+        )
+        withheld_dec = to_decimal(gross_dec - net_transferred_dec)
+        legs = [
+            LedgerLeg(
+                account_code="user_vault",
+                signed_amount=-gross_dec,
+                user=user,
+                description="Traslado automático Caja Fuerte -> Banco TEI",
+            )
+        ]
+        if net_transferred_dec > ZERO:
+            legs.append(
+                LedgerLeg(
+                    account_code="user_verified",
+                    signed_amount=net_transferred_dec,
+                    user=user,
+                    description="Abono neto a Banco TEI tras retenciones",
+                )
+            )
+        if withheld_dec > ZERO:
+            legs.append(
+                LedgerLeg(
+                    account_code="system_tax_withholding",
+                    signed_amount=withheld_dec,
+                    description="Retenciones fiscales (ReteFuente / ReteICA)",
+                )
+            )
+        if gross_dec > ZERO:
+            WalletLedgerService.post_journal(
+                db,
+                event_type="vault_to_bank",
+                legs=legs,
+                reference_type="user",
+                reference_id=str(user.id),
+                description="Traslado automático Caja Fuerte -> Banco TEI",
+                actor_user_id=user.id,
+            )
         auto_transferred = True
 
     return {
-        "released_total": released_total,
+        "released_total": float(released_total_dec),
         "breakdown": {
-            "matrix": pending_matrix,
-            "millionaire": pending_millionaire,
-            "general": pending_general,
+            "matrix": float(pending_matrix_dec),
+            "millionaire": float(pending_millionaire_dec),
+            "general": float(pending_general_dec),
         },
         "auto_transferred": auto_transferred,
-        "net_transferred": net_transferred,
+        "net_transferred": float(net_transferred_dec),
     }

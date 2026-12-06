@@ -1,7 +1,8 @@
-from sqlalchemy import Column, Integer, Float, String, DateTime, ForeignKey
+from sqlalchemy import Column, Integer, String, DateTime, ForeignKey
 from sqlalchemy.orm import relationship
 from datetime import datetime
 from backend.database.connection import Base
+from backend.utils.money import MoneyNumeric
 
 class PaymentRequest(Base):
     __tablename__ = "payment_requests"
@@ -10,7 +11,7 @@ class PaymentRequest(Base):
     merchant_id = Column(Integer, ForeignKey("users.id"), index=True, nullable=False)
     customer_id = Column(Integer, ForeignKey("users.id"), index=True, nullable=False)
     
-    amount = Column(Float, nullable=False)
+    amount = Column(MoneyNumeric(), nullable=False)
     description = Column(String(255), nullable=True, default="Pago en Comercio")
     
     # pending, approved, rejected, expired

@@ -67,4 +67,8 @@ try:
     from . import exchange_rate
 except Exception:
     pass
+try:
+    from . import wallet_ledger
+except Exception:
+    pass
 

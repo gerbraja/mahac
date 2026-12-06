@@ -19,6 +19,8 @@ from backend.mlm.services.closing_service import (
 from backend.mlm.services.pool_service import distribute_monthly_pools
 from backend.mlm.services.payment_service import process_successful_payment
 from backend.routers.admin_modules.deps import get_current_admin_user, get_superadmin_user
+from backend.services.wallet_ledger_service import WalletLedgerService
+from backend.utils.money import ZERO, to_decimal
 
 router = APIRouter()
 
@@ -432,21 +434,41 @@ def apply_manual_bonus(
             )
             
         # Apply the bonus
-        sponsor.available_balance = (sponsor.available_balance or 0.0) + data.amount
-        sponsor.total_earnings = (sponsor.total_earnings or 0.0) + data.amount
-        sponsor.monthly_earnings = (sponsor.monthly_earnings or 0.0) + data.amount
-        
+        bonus_dec = to_decimal(data.amount)
+        if bonus_dec <= ZERO:
+            raise HTTPException(status_code=400, detail="El monto del bono debe ser mayor a cero.")
+
+        sponsor = db.query(User).filter(User.id == data.sponsor_id).with_for_update().first()
+        if not sponsor:
+            raise HTTPException(status_code=404, detail="Patrocinador no encontrado.")
+
         comm = SponsorshipCommission(
             sponsor_id=sponsor.id,
             new_member_id=new_member.id,
-            package_amount=0.0, # Not an actual package sale 
-            commission_amount=data.amount,
-            status="manual_correction"
+            package_amount=0.0,  # Not an actual package sale
+            commission_amount=float(bonus_dec),
+            status="manual_correction",
+            paid_at=datetime.utcnow(),
         )
-        comm.paid_at = datetime.utcnow()
-        
         db.add(comm)
-        db.add(sponsor)
+        db.flush()
+
+        WalletLedgerService.record_movement(
+            db,
+            user=sponsor,
+            account_code="user_available",
+            delta=bonus_dec,
+            event_type="admin_manual_bonus",
+            counterparty_account="system_treasury",
+            reference_type="sponsorship_commission",
+            reference_id=str(comm.id),
+            idempotency_key=f"admin_manual_bonus:{comm.id}",
+            description=f"Bono manual patrocinio #{comm.id}",
+            actor_user_id=current_user.id,
+        )
+        sponsor.total_earnings = float(to_decimal(sponsor.total_earnings or 0) + bonus_dec)
+        sponsor.monthly_earnings = float(to_decimal(sponsor.monthly_earnings or 0) + bonus_dec)
+
         db.commit()
         
         return {
@@ -625,28 +647,42 @@ def reject_withdrawal(
     current_user: User = Depends(get_current_admin_user)
 ):
     """
-    Reject a withdrawal request.
-    REFUND the amount back to the user's bank_balance.
+    Reject a withdrawal request and refund the exact debited verified_balance once.
     """
-    req = db.query(WithdrawalRequest).filter(WithdrawalRequest.id == request_id).first()
+    req = (
+        db.query(WithdrawalRequest)
+        .filter(WithdrawalRequest.id == request_id)
+        .with_for_update()
+        .first()
+    )
     if not req:
         raise HTTPException(status_code=404, detail="Request not found")
-        
+
     if req.status != 'pending':
         raise HTTPException(status_code=400, detail="Request is not pending")
-        
+
     try:
-        user = db.query(User).filter(User.id == req.user_id).first()
-        if user:
-            # Refund
-            user.bank_balance = (user.bank_balance or 0.0) + req.amount
-            # Also restore global available? Yes, because we deducted from BOTH.
-            user.available_balance = (user.available_balance or 0.0) + req.amount
-            
+        user = db.query(User).filter(User.id == req.user_id).with_for_update().first()
+        refund_dec = to_decimal(req.amount)
+        if user and refund_dec > ZERO:
+            WalletLedgerService.record_movement(
+                db,
+                user=user,
+                account_code="user_verified",
+                delta=refund_dec,
+                event_type="withdrawal_refund",
+                counterparty_account="system_treasury",
+                reference_type="withdrawal_request",
+                reference_id=str(req.id),
+                idempotency_key=f"withdrawal_refund:{req.id}",
+                description=f"Reembolso retiro rechazado #{req.id}: {reason}",
+                actor_user_id=current_user.id,
+            )
+
         req.status = 'rejected'
-        req.rejection_reason = reason
+        req.admin_notes = reason
         req.processed_at = datetime.utcnow()
-        
+
         db.commit()
         return {"message": "Withdrawal rejected and funds refunded."}
         

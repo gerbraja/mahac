@@ -2,13 +2,14 @@ from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, Tex
 from sqlalchemy.orm import relationship
 from datetime import datetime
 from backend.database.connection import Base
+from backend.utils.money import MoneyNumeric
 
 class WithdrawalRequest(Base):
     __tablename__ = "withdrawal_requests"
 
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"))
-    amount = Column(Float, nullable=False)
+    amount = Column(MoneyNumeric(), nullable=False)
     
     # matrix, millionaire, general
     source_type = Column(String(50), nullable=False) 

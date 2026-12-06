@@ -1,7 +1,8 @@
-from sqlalchemy import Column, Integer, Float, String, DateTime, ForeignKey
+from sqlalchemy import Column, Integer, String, DateTime, ForeignKey
 from sqlalchemy.orm import relationship
 from datetime import datetime
 from backend.database.connection import Base
+from backend.utils.money import MoneyNumeric
 
 class WalletTransfer(Base):
     __tablename__ = "wallet_transfers"
@@ -10,7 +11,7 @@ class WalletTransfer(Base):
     sender_id = Column(Integer, ForeignKey("users.id"), index=True, nullable=False)
     recipient_id = Column(Integer, ForeignKey("users.id"), index=True, nullable=False)
     
-    amount = Column(Float, nullable=False)
+    amount = Column(MoneyNumeric(), nullable=False)
     status = Column(String(50), default="completed")  # completed, refunded
     
     created_at = Column(DateTime, default=datetime.utcnow, index=True)

@@ -1,5 +1,6 @@
 from sqlalchemy.orm import Session
 from datetime import datetime
+from decimal import Decimal
 from typing import List, Optional
 import os
 
@@ -9,6 +10,8 @@ from backend.database.models.unilevel import UnilevelMember, UnilevelCommission
 from backend.database.models.binary import BinaryCommission
 from backend.database.models.binary_millionaire import BinaryMillionaireMember
 from backend.services.exchange_rate_service import DEFAULT_INTERNAL_TEI_RATE, ExchangeRateService
+from backend.services.wallet_ledger_service import LedgerLeg, WalletLedgerService
+from backend.utils.money import ZERO, to_decimal
 
 EXCHANGE_RATE = DEFAULT_INTERNAL_TEI_RATE
 WOMPI_GATEWAY_PCT = float(os.getenv("WOMPI_FEE_PCT", "0.0265"))
@@ -50,17 +53,54 @@ def _credit_50_50_loyalty_and_vault(
       - 50% va a 🔒 Caja Fuerte (bank_balance) -> Paga impuestos de ley (ReteFuente 6% + ReteICA) al pasar a Banco TEI.
       - 50% va a 🎁 BOLSA DE FIDELIZACIÓN TEI (purchase_balance) -> 0% retención, canjeable 100% en productos, servicios y viajes TEI RIDE.
     """
-    if not beneficiary or bonus_usd <= 0:
+    bonus_dec = to_decimal(bonus_usd)
+    if not beneficiary or bonus_dec <= ZERO:
         return
 
-    vault_half_usd = round(bonus_usd * 0.50, 4)
-    loyalty_half_usd = round(bonus_usd * 0.50, 4)
+    vault_half_dec = to_decimal(bonus_dec * Decimal("0.50"))
+    loyalty_half_dec = to_decimal(bonus_dec - vault_half_dec)
+    total_credited_dec = to_decimal(vault_half_dec + loyalty_half_dec)
 
-    beneficiary.bank_balance = round((beneficiary.bank_balance or 0.0) + vault_half_usd, 4)
-    beneficiary.purchase_balance = round((beneficiary.purchase_balance or 0.0) + loyalty_half_usd, 4)
-    beneficiary.total_earnings = round((beneficiary.total_earnings or 0.0) + bonus_usd, 4)
-    beneficiary.monthly_earnings = round((beneficiary.monthly_earnings or 0.0) + bonus_usd, 4)
+    legs = []
+    if vault_half_dec > ZERO:
+        legs.append(
+            LedgerLeg(
+                account_code="user_vault",
+                signed_amount=vault_half_dec,
+                user=beneficiary,
+                description=f"Bono 50% Caja Fuerte ({comm_type} N{level})",
+            )
+        )
+    if loyalty_half_dec > ZERO:
+        legs.append(
+            LedgerLeg(
+                account_code="user_purchase",
+                signed_amount=loyalty_half_dec,
+                user=beneficiary,
+                description=f"Bono 50% Bolsa Fidelización ({comm_type} N{level})",
+            )
+        )
+    if legs and total_credited_dec > ZERO:
+        legs.append(
+            LedgerLeg(
+                account_code="system_treasury",
+                signed_amount=-total_credited_dec,
+                description=f"Emisión bono físico 50/50 ({comm_type} N{level})",
+            )
+        )
+        WalletLedgerService.post_journal(
+            db,
+            event_type=f"physical_{comm_type}"[:60],
+            legs=legs,
+            reference_type="user",
+            reference_id=str(beneficiary.id),
+            description=f"Reparto físico 50/50 nivel {level}",
+        )
 
+    beneficiary.total_earnings = float(to_decimal(beneficiary.total_earnings or 0) + bonus_dec)
+    beneficiary.monthly_earnings = float(to_decimal(beneficiary.monthly_earnings or 0) + bonus_dec)
+
+    bonus_float = float(bonus_dec)
     # Registrar en tablas de comisiones para trazabilidad e historial en Billetera Digital,
     # marcando como liberado en released_general / released_millionaire para que auto_release
     # no intente moverlo nuevamente desde available_balance.
@@ -68,24 +108,24 @@ def _credit_50_50_loyalty_and_vault(
         if comm_type == "millionaire":
             comm = BinaryCommission(
                 user_id=beneficiary.id,
-                sale_amount=round(sale_usd, 4),
-                commission_amount=round(bonus_usd, 4),
+                sale_amount=float(to_decimal(sale_usd)),
+                commission_amount=bonus_float,
                 level=level,
                 type="millionaire_level_bonus"
             )
             db.add(comm)
-            beneficiary.released_millionaire = round((beneficiary.released_millionaire or 0.0) + bonus_usd, 4)
+            beneficiary.released_millionaire = float(to_decimal(beneficiary.released_millionaire or 0) + bonus_dec)
         else:
             u_type = "matching" if comm_type == "matching" else "unilevel"
             comm = UnilevelCommission(
                 user_id=beneficiary.id,
-                sale_amount=round(sale_usd, 4),
-                commission_amount=round(bonus_usd, 4),
+                sale_amount=float(to_decimal(sale_usd)),
+                commission_amount=bonus_float,
                 level=level,
                 type=u_type
             )
             db.add(comm)
-            beneficiary.released_general = round((beneficiary.released_general or 0.0) + bonus_usd, 4)
+            beneficiary.released_general = float(to_decimal(beneficiary.released_general or 0) + bonus_dec)
     except Exception as log_err:
         print(f"⚠️ Warning logging physical commission history: {log_err}")
 

@@ -2,6 +2,7 @@ from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, Dat
 from sqlalchemy.orm import relationship
 from datetime import datetime
 from ..connection import Base
+from backend.utils.money import MoneyNumeric
 
 
 class User(Base):
@@ -61,9 +62,9 @@ class User(Base):
     tax_regime = Column(String(100), nullable=True)      # Responsabilidad fiscal
 
     # Earnings fields for commission payouts
-    monthly_earnings = Column(Float, default=0.0)
-    total_earnings = Column(Float, default=0.0)
-    available_balance = Column(Float, default=0.0)
+    monthly_earnings = Column(MoneyNumeric(), default=0.0)
+    total_earnings = Column(MoneyNumeric(), default=0.0)
+    available_balance = Column(MoneyNumeric(), default=0.0)
     
     # Active Status expiration and Eligibility
     active_until = Column(DateTime, nullable=True) # If now() > active_until, user is inactive for commissions
@@ -71,17 +72,17 @@ class User(Base):
     is_founder = Column(Boolean, default=False)    # True if user is one of the 770 Founders
     
     # New Bank Model Columns
-    bank_balance = Column(Float, default=0.0)        # 🟡 Caja Fuerte
-    released_matrix = Column(Float, default=0.0)
-    released_millionaire = Column(Float, default=0.0)
-    released_general = Column(Float, default=0.0)
-    verified_balance = Column(Float, default=0.0)    # 🟢 Nuevo Banco (requiere KYC + $50)
+    bank_balance = Column(MoneyNumeric(), default=0.0)        # 🟡 Caja Fuerte
+    released_matrix = Column(MoneyNumeric(), default=0.0)
+    released_millionaire = Column(MoneyNumeric(), default=0.0)
+    released_general = Column(MoneyNumeric(), default=0.0)
+    verified_balance = Column(MoneyNumeric(), default=0.0)    # 🟢 Nuevo Banco (requiere KYC + $50)
     
     # KYC / Verification
     is_kyc_verified = Column(Boolean, default=False)
 
-    crypto_balance = Column(Float, default=0.0)  # TEI Coin Balance
-    purchase_balance = Column(Float, default=0.0)  # Credit for product purchases only
+    crypto_balance = Column(MoneyNumeric(), default=0.0)  # TEI Coin Balance
+    purchase_balance = Column(MoneyNumeric(), default=0.0)  # Credit for product purchases only
     
     membership_number = Column(Integer, unique=True, nullable=True)
     membership_code = Column(String(32), unique=True, nullable=True)

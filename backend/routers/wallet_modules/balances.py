@@ -30,7 +30,9 @@ from backend.routers.wallet_modules.common import (
     execute_user_release_to_vault,
 )
 from backend.services.exchange_rate_service import ExchangeRateService
+from backend.services.wallet_ledger_service import LedgerLeg, WalletLedgerService
 from backend.utils.concurrency import verify_transaction_pin
+from backend.utils.money import ZERO, to_cents, to_decimal
 from backend.utils.timezone import now_bogota
 
 router = APIRouter()
@@ -414,11 +416,12 @@ def transfer_to_bank(
             detail="Debes completar y tener aprobado tu KYC antes de usar el Banco."
         )
 
-    gross = round(current_user.bank_balance or 0.0, 4)
+    gross_dec = to_decimal(current_user.bank_balance or 0)
+    gross = float(gross_dec)
 
     # 2. Check minimum
     exchange_rate = ExchangeRateService.get_internal_rate(db)
-    if round(gross, 2) < BANK_TRANSFER_MINIMUM_USD:
+    if to_cents(gross_dec) < to_cents(BANK_TRANSFER_MINIMUM_USD):
         min_cop = int(round(BANK_TRANSFER_MINIMUM_USD * exchange_rate))
         raise HTTPException(
             status_code=400,
@@ -428,16 +431,50 @@ def transfer_to_bank(
 
     # 3. Apply withholding (ReteFuente + ReteICA)
     today_year = now_bogota().year
-    net_amount = _apply_withholding(db, current_user, gross, 'vault_to_bank', today_year)
+    net_dec = to_decimal(_apply_withholding(db, current_user, gross, 'vault_to_bank', today_year))
+    net_amount = float(net_dec)
+    withheld_dec = to_decimal(gross_dec - net_dec)
 
-    # 4. Move funds
-    current_user.bank_balance = 0.0
-    current_user.verified_balance = round((current_user.verified_balance or 0.0) + net_amount, 4)
+    # 4. Move funds via immutable double-entry ledger
+    legs = [
+        LedgerLeg(
+            account_code="user_vault",
+            signed_amount=-gross_dec,
+            user=current_user,
+            description="Transferencia de Caja Fuerte a Banco TEI",
+        )
+    ]
+    if net_dec > ZERO:
+        legs.append(
+            LedgerLeg(
+                account_code="user_verified",
+                signed_amount=net_dec,
+                user=current_user,
+                description="Abono neto a Banco TEI tras retenciones",
+            )
+        )
+    if withheld_dec > ZERO:
+        legs.append(
+            LedgerLeg(
+                account_code="system_tax_withholding",
+                signed_amount=withheld_dec,
+                description="Retenciones fiscales (ReteFuente / ReteICA)",
+            )
+        )
+    WalletLedgerService.post_journal(
+        db,
+        event_type="vault_to_bank",
+        legs=legs,
+        reference_type="user",
+        reference_id=str(current_user.id),
+        description="Traslado manual Caja Fuerte -> Banco TEI",
+        actor_user_id=current_user.id,
+    )
 
     db.commit()
     db.refresh(current_user)
 
-    withheld = round(gross - net_amount, 4)
+    withheld = float(withheld_dec)
 
     return {
         "message": "✅ Fondos transferidos al Banco exitosamente.",
@@ -627,63 +664,65 @@ def request_withdrawal(
     # 1. Validate against BANK BALANCE (verified_balance) + Tiered System Usage Fee
     if data.amount <= 0:
         raise HTTPException(status_code=400, detail="El monto debe ser mayor a 0.")
-        
-    verified_bal = round(current_user.verified_balance or 0.0, 2)
-    req_amount = round(data.amount, 2)
-    system_fee_usd = _calculate_system_usage_fee_usd(req_amount, exchange_rate=exchange_rate)
-    total_required_usd = round(req_amount + system_fee_usd, 2)
 
-    if req_amount > verified_bal:
+    user_verified_exact = to_decimal(current_user.verified_balance or 0)
+    verified_bal_dec = to_cents(user_verified_exact)
+    req_amount_dec = to_cents(data.amount)
+    verified_bal = float(verified_bal_dec)
+    req_amount = float(req_amount_dec)
+    system_fee_dec = to_cents(_calculate_system_usage_fee_usd(req_amount, exchange_rate=exchange_rate))
+    system_fee_usd = float(system_fee_dec)
+    total_required_dec = to_cents(req_amount_dec + system_fee_dec)
+    total_required_usd = float(total_required_dec)
+
+    if req_amount_dec > verified_bal_dec:
         raise HTTPException(status_code=400, detail=f"Saldo en Banco insuficiente (${verified_bal:.2f} USD). Asegúrate de tener los fondos en Banco listos para retirar.")
 
     try:
         # Si el usuario tiene saldo para cubrir monto + tarifa del sistema, se cobra la tarifa adicional.
         # Si el usuario ingresó exactamente todo su saldo disponible y no alcanza para la tarifa aparte,
         # se descuenta la tarifa del monto retirado para que pueda retirar el 100% de su saldo sin bloqueo.
-        if total_required_usd <= verified_bal:
-            actual_deduct = min(round(data.amount + system_fee_usd, 4), current_user.verified_balance or 0.0)
-            withdrawal_amount = round(data.amount, 2)
+        if total_required_dec <= verified_bal_dec:
+            actual_deduct_dec = min(to_decimal(to_decimal(data.amount) + system_fee_dec), user_verified_exact)
+            withdrawal_amount_dec = req_amount_dec
         else:
-            actual_deduct = current_user.verified_balance or 0.0
-            withdrawal_amount = round(verified_bal - system_fee_usd, 2)
-            if withdrawal_amount < BANK_WITHDRAWAL_MINIMUM_USD:
+            actual_deduct_dec = user_verified_exact
+            withdrawal_amount_dec = to_cents(verified_bal_dec - system_fee_dec)
+            if withdrawal_amount_dec < to_cents(BANK_WITHDRAWAL_MINIMUM_USD):
                 raise HTTPException(
                     status_code=400,
                     detail=f"Saldo insuficiente para cubrir el monto de retiro (${req_amount:.2f} USD) más la tarifa de uso del sistema (+${system_fee_usd:.2f} USD). Total requerido: ${total_required_usd:.2f} USD."
                 )
-        
+
         # Deduct pending POS Cash commissions if user is a merchant
         from backend.database.models.merchant import Merchant
         from backend.database.models.physical_transaction import PhysicalTransaction
-        
+
         merchant_profile = db.query(Merchant).filter(Merchant.user_id == current_user.id).first()
         if merchant_profile:
             pending_txs = db.query(PhysicalTransaction).filter(
                 PhysicalTransaction.merchant_id == merchant_profile.id,
                 PhysicalTransaction.status == "pending_merchant_payment"
             ).all()
-            
+
             total_pending_cop = sum(tx.commission_amount for tx in pending_txs)
-            total_pending_usd = total_pending_cop / exchange_rate
-            
-            if total_pending_usd > 0:
-                if withdrawal_amount >= total_pending_usd:
-                    withdrawal_amount = round(withdrawal_amount - total_pending_usd, 2)
-                    # Mark as paid
+            total_pending_usd_dec = to_decimal(total_pending_cop / exchange_rate)
+
+            if total_pending_usd_dec > ZERO:
+                if withdrawal_amount_dec >= total_pending_usd_dec:
+                    withdrawal_amount_dec = to_cents(withdrawal_amount_dec - total_pending_usd_dec)
                     for tx in pending_txs:
                         tx.status = "paid_by_merchant"
                         tx.paid_at = datetime.utcnow()
                 else:
-                    raise HTTPException(status_code=400, detail=f"Tu deuda de comisiones por ventas en efectivo (${total_pending_usd:.2f} USD) supera el monto que intentas retirar. Por favor liquida tu deuda primero o aumenta el monto de retiro.")
+                    raise HTTPException(status_code=400, detail=f"Tu deuda de comisiones por ventas en efectivo (${float(total_pending_usd_dec):.2f} USD) supera el monto que intentas retirar. Por favor liquida tu deuda primero o aumenta el monto de retiro.")
 
-        # Deduct from verified_balance (Banco)
-        current_user.verified_balance = max(0.0, round((current_user.verified_balance or 0.0) - actual_deduct, 4))
-        
+        withdrawal_amount = float(withdrawal_amount_dec)
+
         # Fetch compliance record for verified bank details
         from backend.database.models.compliance_record import ComplianceRecord
         kyc_record = db.query(ComplianceRecord).filter(ComplianceRecord.user_id == current_user.id).first()
-        
-        verified_payment_info = ""
+
         if kyc_record and kyc_record.bank_name and kyc_record.bank_account_number:
             verified_payment_info = (
                 f"Banco: {kyc_record.bank_name} | "
@@ -697,7 +736,7 @@ def request_withdrawal(
         if system_fee_usd > 0:
             verified_payment_info += f" | Tarifa uso sistema: ${system_fee_usd:.2f} USD"
 
-        # Create Request
+        # Create Request first to get its primary key for immutable ledger reference
         req = WithdrawalRequest(
             user_id=current_user.id,
             amount=withdrawal_amount,
@@ -706,6 +745,47 @@ def request_withdrawal(
             payment_info=verified_payment_info
         )
         db.add(req)
+        db.flush()
+
+        # Debit verified_balance via immutable double-entry ledger
+        if actual_deduct_dec > ZERO:
+            fee_portion = min(system_fee_dec, actual_deduct_dec)
+            treasury_portion = to_decimal(actual_deduct_dec - fee_portion)
+            legs = [
+                LedgerLeg(
+                    account_code="user_verified",
+                    signed_amount=-actual_deduct_dec,
+                    user=current_user,
+                    description=f"Retiro a banco personal #{req.id}",
+                )
+            ]
+            if fee_portion > ZERO:
+                legs.append(
+                    LedgerLeg(
+                        account_code="system_fees",
+                        signed_amount=fee_portion,
+                        description=f"Tarifa de uso del sistema retiro #{req.id}",
+                    )
+                )
+            if treasury_portion > ZERO:
+                legs.append(
+                    LedgerLeg(
+                        account_code="system_treasury",
+                        signed_amount=treasury_portion,
+                        description=f"Obligación de pago retiro #{req.id}",
+                    )
+                )
+            WalletLedgerService.post_journal(
+                db,
+                event_type="withdrawal_request",
+                legs=legs,
+                reference_type="withdrawal_request",
+                reference_id=str(req.id),
+                idempotency_key=f"withdrawal_request:{req.id}",
+                description=f"Solicitud de retiro #{req.id}",
+                actor_user_id=current_user.id,
+            )
+
         db.commit()
         
         fee_msg = f" (Tarifa de uso del sistema aplicada: +${system_fee_usd:.2f} USD)." if system_fee_usd > 0 else "."
@@ -756,58 +836,114 @@ def pay_order(
 
     # 3. Check Balance
     exchange_rate = ExchangeRateService.get_internal_rate(db)
-    amount_to_deduct = order.total_usd
+    amount_dec = to_decimal(order.total_usd)
 
     # SAFETY: Force recalculation if total_usd is missing or zero
-    if amount_to_deduct <= 0 and order.total_cop > 0:
-         amount_to_deduct = order.total_cop / exchange_rate
-    
-    if amount_to_deduct <= 0:
-         raise HTTPException(status_code=400, detail="Monto del pedido inválido (0 USD). Contacte soporte.")
+    if amount_dec <= ZERO and to_decimal(order.total_cop) > ZERO:
+        amount_dec = to_decimal(to_decimal(order.total_cop) / to_decimal(exchange_rate))
+
+    if amount_dec <= ZERO:
+        raise HTTPException(status_code=400, detail="Monto del pedido inválido (0 USD). Contacte soporte.")
 
     source = (payload.payment_source or getattr(order, "payment_method", "") or "wallet_bank").lower()
-    loyalty_bal = float(current_user.purchase_balance or 0.0)
-    verified_bal = float(current_user.verified_balance or 0.0)
-    vault_bal = float(current_user.bank_balance or 0.0)
+    loyalty_dec = to_decimal(current_user.purchase_balance or 0)
+    verified_dec = to_decimal(current_user.verified_balance or 0)
+    vault_dec = to_decimal(current_user.bank_balance or 0)
+    amount_to_deduct = float(amount_dec)
 
     if source in ["loyalty_bag", "bolsa_fidelizacion", "purchase_balance"]:
-        if round(loyalty_bal, 2) < round(amount_to_deduct, 2):
+        if to_cents(loyalty_dec) < to_cents(amount_dec):
+            loyalty_bal = float(loyalty_dec)
             raise HTTPException(
                 status_code=400,
                 detail=f"Saldo insuficiente en Bolsa de Fidelización TEI. Tienes ${loyalty_bal:.2f} USD (${loyalty_bal*exchange_rate:,.0f} COP) y necesitas ${amount_to_deduct:.2f} USD (${amount_to_deduct*exchange_rate:,.0f} COP)."
             )
     else:
-        total_usable = round(verified_bal + vault_bal + loyalty_bal, 2)
-        if total_usable < round(amount_to_deduct, 2):
+        total_usable = float(to_cents(verified_dec + vault_dec + loyalty_dec))
+        if to_cents(verified_dec + vault_dec + loyalty_dec) < to_cents(amount_dec):
             raise HTTPException(status_code=400, detail=f"Saldo insuficiente en Banco TEI. Tienes ${total_usable:.2f} USD, necesitas ${amount_to_deduct:.2f} USD.")
 
     try:
         provider_used = "wallet_bank"
+        legs = []
         if source in ["loyalty_bag", "bolsa_fidelizacion", "purchase_balance"]:
-            current_user.purchase_balance = max(0.0, round(loyalty_bal - amount_to_deduct, 4))
+            deduct_loyalty = min(amount_dec, loyalty_dec)
+            if deduct_loyalty > ZERO:
+                legs.append(
+                    LedgerLeg(
+                        account_code="user_purchase",
+                        signed_amount=-deduct_loyalty,
+                        user=current_user,
+                        description=f"Pago Orden #{order.id} con Bolsa de Fidelización",
+                    )
+                )
+            total_debited_dec = deduct_loyalty
             provider_used = "loyalty_bag"
         else:
-            # 4. Deduct Balance (prioritize verified_balance, then bank_balance, then purchase_balance)
-            if verified_bal >= amount_to_deduct:
-                current_user.verified_balance = max(0.0, round(verified_bal - amount_to_deduct, 4))
-            elif (verified_bal + vault_bal) >= amount_to_deduct:
-                rem = round(amount_to_deduct - verified_bal, 4)
-                current_user.verified_balance = 0.0
-                current_user.bank_balance = max(0.0, round(vault_bal - rem, 4))
-            else:
-                rem = round(amount_to_deduct - verified_bal - vault_bal, 4)
-                current_user.verified_balance = 0.0
-                current_user.bank_balance = 0.0
-                current_user.purchase_balance = max(0.0, round(loyalty_bal - rem, 4))
-        
+            rem = amount_dec
+            deduct_verified = min(verified_dec, rem)
+            rem = to_decimal(rem - deduct_verified)
+            deduct_vault = min(vault_dec, rem)
+            rem = to_decimal(rem - deduct_vault)
+            deduct_loyalty = min(loyalty_dec, rem)
+            total_debited_dec = to_decimal(deduct_verified + deduct_vault + deduct_loyalty)
+
+            if deduct_verified > ZERO:
+                legs.append(
+                    LedgerLeg(
+                        account_code="user_verified",
+                        signed_amount=-deduct_verified,
+                        user=current_user,
+                        description=f"Pago Orden #{order.id} desde Banco TEI",
+                    )
+                )
+            if deduct_vault > ZERO:
+                legs.append(
+                    LedgerLeg(
+                        account_code="user_vault",
+                        signed_amount=-deduct_vault,
+                        user=current_user,
+                        description=f"Pago Orden #{order.id} desde Caja Fuerte",
+                    )
+                )
+            if deduct_loyalty > ZERO:
+                legs.append(
+                    LedgerLeg(
+                        account_code="user_purchase",
+                        signed_amount=-deduct_loyalty,
+                        user=current_user,
+                        description=f"Pago Orden #{order.id} desde Bolsa de Fidelización",
+                    )
+                )
+
+        if total_debited_dec > ZERO:
+            legs.append(
+                LedgerLeg(
+                    account_code="system_treasury",
+                    signed_amount=total_debited_dec,
+                    description=f"Ingreso tesorería por Orden #{order.id}",
+                )
+            )
+            WalletLedgerService.post_journal(
+                db,
+                event_type="order_payment",
+                legs=legs,
+                reference_type="order",
+                reference_id=str(order.id),
+                idempotency_key=f"order_wallet_payment:{order.id}",
+                description=f"Pago Orden #{order.id} ({provider_used})",
+                actor_user_id=current_user.id,
+            )
+
+        deducted_float = float(total_debited_dec)
         # 5. Create Transaction Record
         tx = PaymentTransaction(
             order_id=order.id,
             provider=provider_used,
-            amount=amount_to_deduct,
+            amount=deducted_float,
             currency="USD",
             status="approved",
-            metadata_json={"deducted_usd": amount_to_deduct, "original_cop": order.total_cop, "source": provider_used}
+            metadata_json={"deducted_usd": deducted_float, "original_cop": float(order.total_cop or 0.0), "source": provider_used}
         )
         db.add(tx)
         db.commit()

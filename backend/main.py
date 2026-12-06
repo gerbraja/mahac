@@ -299,6 +299,10 @@ print("DEBUG: [MAIN] Importing cron router...", flush=True)
 from backend.routers import cron as cron_router
 app.include_router(cron_router.router)
 
+print("DEBUG: [MAIN] Importing ledger router...", flush=True)
+from backend.routers import ledger as ledger_router
+app.include_router(ledger_router.router)
+
 print("DEBUG: [MAIN] All routers imported. Startup complete.", flush=True)
 
 # ========================================================

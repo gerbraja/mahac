@@ -15,7 +15,9 @@ from backend.database.models.order import Order
 from backend.database.models.qualified_rank import QualifiedRank, UserQualifiedRank
 from backend.database.models.unilevel import UnilevelCommission, UnilevelMember
 from backend.database.models.user import User
+from backend.services.wallet_ledger_service import WalletLedgerService
 from backend.utils.concurrency import lock_users_ordered
+from backend.utils.money import ZERO, to_decimal
 from backend.utils.timezone import bogota_datetime_to_utc_naive, now_bogota
 
 
@@ -151,17 +153,39 @@ def process_monthly_closing(db: Session, period: Optional[str] = None):
 
         sponsor_user = locked_sponsors.get(sponsor_id)
         if sponsor_user:
-            sponsor_user.available_balance = round(
-                (sponsor_user.available_balance or 0.0) + matching_bonus, 4
+            matching_dec = to_decimal(matching_bonus)
+            crypto_dec = to_decimal(crypto_bonus)
+            if matching_dec > ZERO:
+                WalletLedgerService.record_movement(
+                    db,
+                    user=sponsor_user,
+                    account_code="user_available",
+                    delta=matching_dec,
+                    event_type="mlm_closing_matching",
+                    counterparty_account="system_treasury",
+                    reference_type="monthly_closing_run",
+                    reference_id=f"{period_str}:{sponsor_id}:{entry['beneficiary_id']}",
+                    idempotency_key=f"closing_matching:{period_str}:{sponsor_id}:{entry['beneficiary_id']}",
+                    description=f"Bono Matching Cierre Mensual {period_str}",
+                )
+            if crypto_dec > ZERO:
+                WalletLedgerService.record_movement(
+                    db,
+                    user=sponsor_user,
+                    account_code="user_crypto",
+                    delta=crypto_dec,
+                    event_type="mlm_closing_crypto",
+                    counterparty_account="system_treasury",
+                    reference_type="monthly_closing_run",
+                    reference_id=f"{period_str}:{sponsor_id}:{entry['beneficiary_id']}",
+                    idempotency_key=f"closing_crypto:{period_str}:{sponsor_id}:{entry['beneficiary_id']}",
+                    description=f"Bono Crypto Fidelización Cierre Mensual {period_str}",
+                )
+            sponsor_user.monthly_earnings = float(
+                to_decimal(sponsor_user.monthly_earnings or 0) + matching_dec
             )
-            sponsor_user.monthly_earnings = round(
-                (sponsor_user.monthly_earnings or 0.0) + matching_bonus, 4
-            )
-            sponsor_user.total_earnings = round(
-                (sponsor_user.total_earnings or 0.0) + matching_bonus, 4
-            )
-            sponsor_user.crypto_balance = round(
-                (sponsor_user.crypto_balance or 0.0) + crypto_bonus, 4
+            sponsor_user.total_earnings = float(
+                to_decimal(sponsor_user.total_earnings or 0) + matching_dec
             )
 
         total_matching_usd += matching_bonus
@@ -272,19 +296,35 @@ def process_global_pool(db: Session, period: Optional[str] = None):
         db.flush()
 
         for uqr in qualified_users:
+            amount_per_user_dec = to_decimal(amount_per_user)
             db.add(
                 GlobalPoolPayout(
                     distribution_id=dist_record.id,
                     user_id=uqr.user_id,
-                    amount=amount_per_user,
+                    amount=float(amount_per_user_dec),
                     created_at=now,
                 )
             )
             user = locked_users.get(uqr.user_id)
-            if user:
-                user.total_earnings = round((user.total_earnings or 0.0) + amount_per_user, 4)
-                user.available_balance = round((user.available_balance or 0.0) + amount_per_user, 4)
-                user.monthly_earnings = round((user.monthly_earnings or 0.0) + amount_per_user, 4)
+            if user and amount_per_user_dec > ZERO:
+                WalletLedgerService.record_movement(
+                    db,
+                    user=user,
+                    account_code="user_available",
+                    delta=amount_per_user_dec,
+                    event_type="mlm_global_pool",
+                    counterparty_account="system_pool_reserve",
+                    reference_type="global_pool_distribution",
+                    reference_id=str(dist_record.id),
+                    idempotency_key=f"closing_global_pool:{period_str}:{dist_record.id}:{user.id}",
+                    description=f"Bono Global Pool {period_str} ({rank_name})",
+                )
+                user.total_earnings = float(
+                    to_decimal(user.total_earnings or 0) + amount_per_user_dec
+                )
+                user.monthly_earnings = float(
+                    to_decimal(user.monthly_earnings or 0) + amount_per_user_dec
+                )
             payout_count += 1
 
         total_distributed_usd += share_pool
@@ -298,7 +338,9 @@ def process_global_pool(db: Session, period: Optional[str] = None):
         )
 
     if total_distributed_usd > 0:
-        pool.current_balance = max(0.0, round((pool.current_balance or 0.0) - total_distributed_usd, 4))
+        pool.current_balance = float(
+            max(ZERO, to_decimal(pool.current_balance or 0) - to_decimal(total_distributed_usd))
+        )
 
     run.status = "completed"
     run.processed_count = payout_count

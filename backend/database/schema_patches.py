@@ -15,6 +15,7 @@ from backend.database.models.compliance_record import ComplianceRecord  # noqa: 
 from backend.database.models.monthly_fiscal_closing import MonthlyFiscalClosing  # noqa: F401
 from backend.database.models.monthly_closing_run import MonthlyClosingRun  # noqa: F401
 from backend.database.models.wallet import WalletHistory  # noqa: F401
+from backend.database.models.wallet_ledger import WalletLedgerEntry  # noqa: F401
 from backend.database.models.exchange_rate import ExchangeRateConfig  # noqa: F401
 
 
@@ -131,6 +132,97 @@ SCHEMA_STATEMENTS = [
     "ALTER TABLE compliance_records ADD COLUMN IF NOT EXISTS cedula_gcs_path VARCHAR(500)",
     "ALTER TABLE compliance_records ADD COLUMN IF NOT EXISTS bank_gcs_path VARCHAR(500)",
     "ALTER TABLE compliance_records ADD COLUMN IF NOT EXISTS profile_photo_gcs_path VARCHAR(500)",
+    """CREATE TABLE IF NOT EXISTS wallet_ledger_entries (
+        id SERIAL PRIMARY KEY,
+        journal_id VARCHAR(64) NOT NULL,
+        leg_index INTEGER NOT NULL DEFAULT 0,
+        idempotency_key VARCHAR(160),
+        user_id INTEGER REFERENCES users(id),
+        account_code VARCHAR(50) NOT NULL,
+        entry_type VARCHAR(10) NOT NULL CHECK (entry_type IN ('debit', 'credit')),
+        amount NUMERIC(18, 4) NOT NULL CHECK (amount > 0),
+        signed_amount NUMERIC(18, 4) NOT NULL,
+        currency VARCHAR(10) NOT NULL DEFAULT 'USD',
+        balance_before NUMERIC(18, 4),
+        balance_after NUMERIC(18, 4),
+        event_type VARCHAR(60) NOT NULL,
+        reference_type VARCHAR(50),
+        reference_id VARCHAR(100),
+        description VARCHAR(500),
+        actor_user_id INTEGER REFERENCES users(id),
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT uq_wallet_ledger_journal_leg UNIQUE (journal_id, leg_index),
+        CONSTRAINT uq_wallet_ledger_idempotency_leg UNIQUE (idempotency_key, leg_index)
+    )""",
+    "CREATE INDEX IF NOT EXISTS ix_wallet_ledger_entries_journal_id ON wallet_ledger_entries(journal_id)",
+    "CREATE INDEX IF NOT EXISTS ix_wallet_ledger_entries_idempotency_key ON wallet_ledger_entries(idempotency_key)",
+    "CREATE INDEX IF NOT EXISTS ix_wallet_ledger_entries_user_id ON wallet_ledger_entries(user_id)",
+    "CREATE INDEX IF NOT EXISTS ix_wallet_ledger_entries_account_code ON wallet_ledger_entries(account_code)",
+    "CREATE INDEX IF NOT EXISTS ix_wallet_ledger_entries_event_type ON wallet_ledger_entries(event_type)",
+    "CREATE INDEX IF NOT EXISTS ix_wallet_ledger_entries_reference_id ON wallet_ledger_entries(reference_id)",
+    "CREATE INDEX IF NOT EXISTS ix_wallet_ledger_entries_created_at ON wallet_ledger_entries(created_at)",
+    """CREATE OR REPLACE FUNCTION prevent_wallet_ledger_mutation()
+    RETURNS TRIGGER AS $$
+    BEGIN
+        RAISE EXCEPTION 'wallet_ledger_entries is immutable (% is prohibited)', TG_OP;
+    END;
+    $$ LANGUAGE plpgsql""",
+    """DO $$
+    BEGIN
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_trigger WHERE tgname = 'trg_prevent_wallet_ledger_mutation'
+        ) THEN
+            CREATE TRIGGER trg_prevent_wallet_ledger_mutation
+            BEFORE UPDATE OR DELETE ON wallet_ledger_entries
+            FOR EACH ROW EXECUTE FUNCTION prevent_wallet_ledger_mutation();
+        END IF;
+    END $$""",
+    """DO $$
+    DECLARE
+        pair RECORD;
+        curr_type TEXT;
+        curr_prec INT;
+        curr_scale INT;
+    BEGIN
+        FOR pair IN SELECT * FROM (VALUES
+            ('users', 'monthly_earnings'), ('users', 'total_earnings'),
+            ('users', 'available_balance'), ('users', 'bank_balance'),
+            ('users', 'released_matrix'), ('users', 'released_millionaire'),
+            ('users', 'released_general'), ('users', 'verified_balance'),
+            ('users', 'crypto_balance'), ('users', 'purchase_balance'),
+            ('wallet_history', 'amount'), ('wallet_transfers', 'amount'),
+            ('withdrawal_requests', 'amount'), ('payment_requests', 'amount'),
+            ('withholding_records', 'gross_amount'), ('withholding_records', 'retefuente_amount'),
+            ('withholding_records', 'reteica_amount'), ('withholding_records', 'total_withheld'),
+            ('withholding_records', 'net_amount'),
+            ('orders', 'total_usd'), ('orders', 'total_cop'), ('orders', 'total_pv'),
+            ('orders', 'shipping_cost_base'), ('orders', 'shipping_tax_amount'),
+            ('payment_transactions', 'amount'),
+            ('merchant_orders', 'total_amount_cop'), ('merchant_orders', 'shipping_cost_cop'),
+            ('merchant_orders', 'commission_amount_cop'), ('merchant_orders', 'guarantee_amount_cop'),
+            ('merchant_orders', 'pending_cash_amount_cop'), ('merchant_order_items', 'unit_price_cop'),
+            ('global_pools', 'total_accumulated'), ('global_pools', 'current_balance'),
+            ('global_pool_distributions', 'total_distributed'), ('global_pool_distributions', 'amount_per_user'),
+            ('global_pool_payouts', 'amount'),
+            ('unilevel_commissions', 'sale_amount'), ('unilevel_commissions', 'commission_amount'),
+            ('binary_commissions', 'sale_amount'), ('binary_commissions', 'commission_amount'),
+            ('binary_global_commissions', 'commission_amount'),
+            ('matrix_commissions', 'amount'),
+            ('sponsorship_commissions', 'package_amount'), ('sponsorship_commissions', 'commission_amount')
+        ) AS cols(tname, cname) LOOP
+            SELECT data_type, numeric_precision, numeric_scale
+            INTO curr_type, curr_prec, curr_scale
+            FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = pair.tname AND column_name = pair.cname;
+
+            IF curr_type IS NOT NULL AND NOT (curr_type = 'numeric' AND curr_prec = 18 AND curr_scale = 4) THEN
+                EXECUTE format(
+                    'ALTER TABLE %I ALTER COLUMN %I TYPE NUMERIC(18, 4) USING ROUND(%I::numeric, 4)',
+                    pair.tname, pair.cname, pair.cname
+                );
+            END IF;
+        END LOOP;
+    END $$""",
 ]
 
 

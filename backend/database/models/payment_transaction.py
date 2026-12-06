@@ -1,6 +1,7 @@
 from sqlalchemy import Column, Integer, String, Float, DateTime, JSON, ForeignKey, func
 from sqlalchemy.orm import relationship
 from backend.database.connection import Base
+from backend.utils.money import MoneyNumeric
 
 
 class PaymentTransaction(Base):
@@ -10,7 +11,7 @@ class PaymentTransaction(Base):
     order_id = Column(Integer, ForeignKey("orders.id"), nullable=True, index=True)
     provider = Column(String(100), nullable=False, default="wompi")
     provider_payment_id = Column(String(255), nullable=True, index=True)
-    amount = Column(Float, nullable=False, default=0.0)
+    amount = Column(MoneyNumeric(), nullable=False, default=0.0)
     currency = Column(String(10), nullable=False, default="COP")
     status = Column(String(50), default="pending")  # pending, success, failed
     idempotency_key = Column(String(255), nullable=True)

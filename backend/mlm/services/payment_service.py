@@ -14,6 +14,8 @@ from backend.mlm.services.activation_service import process_activation
 from backend.mlm.services.binary_millionaire_service import register_in_millionaire, distribute_millionaire_commissions
 from backend.mlm.services.pool_service import accumulate_global_pool
 from backend.services.exchange_rate_service import ExchangeRateService
+from backend.services.wallet_ledger_service import WalletLedgerService
+from backend.utils.money import ZERO, to_decimal
 from backend.services.siigo_service import emit_invoice as emit_siigo_invoice
 from backend.services.shipping_service import generar_guia_interrapidisimo
 from backend.services.notification_service import notify_order_event
@@ -82,18 +84,32 @@ def process_post_payment_commissions(db: Session, user_id: int, total_pv: int, i
                 if user and user.referred_by_id:
                     sponsor = db.query(User).filter(User.id == user.referred_by_id).first()
                     if sponsor:
-                        amount = float(total_direct_bonus_pv)
-                        sponsor.available_balance = (sponsor.available_balance or 0.0) + amount
-                        sponsor.total_earnings = (sponsor.total_earnings or 0.0) + amount
-                        sponsor.monthly_earnings = (sponsor.monthly_earnings or 0.0) + amount
+                        amt_dec = to_decimal(total_direct_bonus_pv)
+                        amount = float(amt_dec)
                         comm = SponsorshipCommission(
                             sponsor_id=sponsor.id,
                             new_member_id=user.id,
-                            package_amount=float(total_cop), 
+                            package_amount=float(total_cop),
                             commission_amount=amount,
-                            status="paid"
+                            status="paid",
                         )
                         db.add(comm)
+                        db.flush()
+                        if amt_dec > ZERO:
+                            WalletLedgerService.record_movement(
+                                db,
+                                user=sponsor,
+                                account_code="user_available",
+                                delta=amt_dec,
+                                event_type="mlm_sponsorship_bonus",
+                                counterparty_account="system_treasury",
+                                reference_type="sponsorship_commission",
+                                reference_id=str(comm.id),
+                                idempotency_key=f"sponsorship_comm:{comm.id}",
+                                description=f"Bono patrocinio directo por usuario #{user.id}",
+                            )
+                        sponsor.total_earnings = float(to_decimal(sponsor.total_earnings or 0) + amt_dec)
+                        sponsor.monthly_earnings = float(to_decimal(sponsor.monthly_earnings or 0) + amt_dec)
                         db.add(sponsor)
                         print(f"💰 Direct Bonus: Paid ${amount} to Sponsor {sponsor.id}")
             except Exception as e:

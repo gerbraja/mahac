@@ -9,7 +9,10 @@ from backend.mlm.services.unilevel_service import calculate_unilevel_commissions
 from backend.mlm.services.binary_millionaire_service import distribute_millionaire_commissions
 from backend.database.models.binary_millionaire import BinaryMillionaireMember
 from backend.services.exchange_rate_service import ExchangeRateService
+from backend.services.wallet_ledger_service import WalletLedgerService
 from backend.utils.concurrency import verify_transaction_pin
+from backend.utils.money import ZERO, to_decimal
+import uuid
 from typing import List, Optional
 from pydantic import BaseModel
 
@@ -150,10 +153,23 @@ def purchase_upgrade(
 
     # 2. Handle Wallet Payment
     verify_transaction_pin(db, current_user, data.pin, action_label="el avance de paquete con billetera")
-    cost_usd = cost_cop / exchange_rate
-    if (current_user.available_balance or 0) < cost_usd:
+    cost_usd_dec = to_decimal(cost_cop / exchange_rate)
+    if to_decimal(current_user.available_balance or 0) < cost_usd_dec:
         raise HTTPException(status_code=400, detail="Insufficient wallet balance")
-    current_user.available_balance -= cost_usd
+    if cost_usd_dec > ZERO:
+        WalletLedgerService.record_movement(
+            db,
+            user=current_user,
+            account_code="user_available",
+            delta=-cost_usd_dec,
+            event_type="upgrade_wallet_payment",
+            counterparty_account="system_treasury",
+            reference_type="upgrade",
+            reference_id=f"{current_user.id}:{data.target_level}",
+            idempotency_key=f"upgrade_wallet:{current_user.id}:{data.target_level}:{uuid.uuid4().hex}",
+            description=f"Avance a {target_pkg['name']}",
+            actor_user_id=current_user.id,
+        )
 
     # 3. Create Order for Products
     if target_pkg["has_products"]:
