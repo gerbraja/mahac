@@ -109,7 +109,7 @@ def upgrade():
             CREATE OR REPLACE FUNCTION prevent_wallet_ledger_mutation()
             RETURNS TRIGGER AS $$
             BEGIN
-                RAISE EXCEPTION 'wallet_ledger_entries is immutable (% is prohibited)', TG_OP;
+                RAISE EXCEPTION USING MESSAGE = 'wallet_ledger_entries is immutable (' || TG_OP || ' is prohibited)';
             END;
             $$ LANGUAGE plpgsql;
             """

@@ -164,7 +164,7 @@ SCHEMA_STATEMENTS = [
     """CREATE OR REPLACE FUNCTION prevent_wallet_ledger_mutation()
     RETURNS TRIGGER AS $$
     BEGIN
-        RAISE EXCEPTION 'wallet_ledger_entries is immutable (% is prohibited)', TG_OP;
+        RAISE EXCEPTION USING MESSAGE = 'wallet_ledger_entries is immutable (' || TG_OP || ' is prohibited)';
     END;
     $$ LANGUAGE plpgsql""",
     """DO $$
@@ -216,10 +216,7 @@ SCHEMA_STATEMENTS = [
             WHERE table_schema = 'public' AND table_name = pair.tname AND column_name = pair.cname;
 
             IF curr_type IS NOT NULL AND NOT (curr_type = 'numeric' AND curr_prec = 18 AND curr_scale = 4) THEN
-                EXECUTE format(
-                    'ALTER TABLE %I ALTER COLUMN %I TYPE NUMERIC(18, 4) USING ROUND(%I::numeric, 4)',
-                    pair.tname, pair.cname, pair.cname
-                );
+                EXECUTE 'ALTER TABLE ' || quote_ident(pair.tname) || ' ALTER COLUMN ' || quote_ident(pair.cname) || ' TYPE NUMERIC(18, 4) USING ROUND(' || quote_ident(pair.cname) || '::numeric, 4)';
             END IF;
         END LOOP;
     END $$""",
