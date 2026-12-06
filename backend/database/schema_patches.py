@@ -11,6 +11,7 @@ from backend.database.models.global_pool import (  # noqa: F401
     GlobalPoolPayout,
 )
 from backend.database.models.media_file import MediaFile  # noqa: F401
+from backend.database.models.compliance_record import ComplianceRecord  # noqa: F401
 from backend.database.models.monthly_fiscal_closing import MonthlyFiscalClosing  # noqa: F401
 from backend.database.models.monthly_closing_run import MonthlyClosingRun  # noqa: F401
 from backend.database.models.wallet import WalletHistory  # noqa: F401
@@ -122,6 +123,14 @@ SCHEMA_STATEMENTS = [
         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )""",
     "CREATE INDEX IF NOT EXISTS ix_exchange_rate_configs_rate_key ON exchange_rate_configs(rate_key)",
+    "ALTER TABLE media_files ALTER COLUMN file_bytes DROP NOT NULL",
+    "ALTER TABLE media_files ADD COLUMN IF NOT EXISTS gcs_bucket VARCHAR(128)",
+    "ALTER TABLE media_files ADD COLUMN IF NOT EXISTS gcs_object_name VARCHAR(512)",
+    "ALTER TABLE media_files ADD COLUMN IF NOT EXISTS size_bytes INTEGER",
+    "ALTER TABLE compliance_records ADD COLUMN IF NOT EXISTS rut_gcs_path VARCHAR(500)",
+    "ALTER TABLE compliance_records ADD COLUMN IF NOT EXISTS cedula_gcs_path VARCHAR(500)",
+    "ALTER TABLE compliance_records ADD COLUMN IF NOT EXISTS bank_gcs_path VARCHAR(500)",
+    "ALTER TABLE compliance_records ADD COLUMN IF NOT EXISTS profile_photo_gcs_path VARCHAR(500)",
 ]
 
 

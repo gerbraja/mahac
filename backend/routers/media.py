@@ -1,9 +1,20 @@
+import logging
+import uuid
+
 from fastapi import APIRouter, UploadFile, File, HTTPException, Depends, Response, Request
 from sqlalchemy.orm import Session
-import logging
 
 from backend.database.connection import get_db
 from backend.database.models.media_file import MediaFile
+from backend.services.storage_service import (
+    StorageServiceError,
+    delete_blob,
+    download_bytes,
+    get_media_bucket,
+    is_gcs_media_enabled,
+    mime_to_extension,
+    upload_bytes,
+)
 from backend.utils.auth import get_current_user
 from backend.utils.rate_limit import limiter
 
@@ -63,21 +74,65 @@ async def upload_media_file(
             detail="El contenido del archivo no coincide con un formato de imagen o PDF legítimo."
         )
 
-    media = MediaFile(
-        filename=file.filename or "uploaded_image",
-        mime_type=file.content_type or "image/jpeg",
-        file_bytes=content
-    )
-    db.add(media)
-    db.commit()
-    db.refresh(media)
+    content_size = len(content)
+    if is_gcs_media_enabled():
+        bucket = get_media_bucket()
+        object_name = f"media/{uuid.uuid4().hex}{mime_to_extension(file.content_type)}"
+        try:
+            upload_bytes(
+                bucket_name=bucket,
+                object_name=object_name,
+                content=content,
+                content_type=file.content_type,
+                cache_control="public, max-age=31536000, immutable",
+            )
+        except StorageServiceError:
+            raise HTTPException(
+                status_code=503,
+                detail="Error temporal al almacenar archivo multimedia.",
+            )
+
+        media = MediaFile(
+            filename=file.filename or "uploaded_image",
+            mime_type=file.content_type or "image/jpeg",
+            file_bytes=None,
+            gcs_bucket=bucket,
+            gcs_object_name=object_name,
+            size_bytes=content_size,
+        )
+        try:
+            db.add(media)
+            db.commit()
+            db.refresh(media)
+        except Exception:
+            db.rollback()
+            delete_blob(bucket, object_name)
+            raise HTTPException(
+                status_code=500,
+                detail="Error al registrar el archivo multimedia en base de datos.",
+            )
+        storage_backend = "gcs"
+    else:
+        media = MediaFile(
+            filename=file.filename or "uploaded_image",
+            mime_type=file.content_type or "image/jpeg",
+            file_bytes=content,
+            size_bytes=content_size,
+        )
+        db.add(media)
+        db.commit()
+        db.refresh(media)
+        storage_backend = "db"
 
     media_url = f"/api/media/{media.id}"
     return {
         "url": media_url,
         "id": media.id,
-        "filename": media.filename
+        "filename": media.filename,
+        "storage": storage_backend,
+        "size_bytes": content_size,
     }
+
 
 @router.get("/{media_id}")
 def get_media_file(media_id: int, request: Request, db: Session = Depends(get_db)):
@@ -95,11 +150,32 @@ def get_media_file(media_id: int, request: Request, db: Session = Depends(get_db
     if not media:
         raise HTTPException(status_code=404, detail="Archivo no encontrado.")
 
-    file_bytes = bytes(media.file_bytes)
+    gcs_object_name = media.gcs_object_name
+    gcs_bucket = media.gcs_bucket
     mime_type = media.mime_type
-    # Expunge large binary object from SQLAlchemy identity map and release connection early
+    file_bytes = None
+
+    if gcs_object_name:
+        try:
+            file_bytes = download_bytes(gcs_bucket or get_media_bucket(), gcs_object_name)
+        except StorageServiceError:
+            db.expunge(media)
+            raise HTTPException(
+                status_code=503,
+                detail="Error temporal al leer archivo multimedia.",
+            )
+        if file_bytes is None:
+            raw = media.file_bytes
+            file_bytes = bytes(raw) if raw is not None else None
+    else:
+        raw = media.file_bytes
+        file_bytes = bytes(raw) if raw is not None else None
+
+    # Expunge large binary object from SQLAlchemy identity map without closing shared session
     db.expunge(media)
-    db.close()
+
+    if file_bytes is None:
+        raise HTTPException(status_code=404, detail="Contenido del archivo no encontrado.")
 
     return Response(
         content=file_bytes,
@@ -108,7 +184,7 @@ def get_media_file(media_id: int, request: Request, db: Session = Depends(get_db
             "ETag": etag,
             "Cache-Control": "public, max-age=31536000, immutable",
             "Content-Security-Policy": "default-src 'none'; sandbox",
-            "X-Content-Type-Options": "nosniff"
-        }
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 

@@ -1,6 +1,6 @@
 
 from sqlalchemy import Column, Integer, String, Boolean, Text, ForeignKey, DateTime, Float, LargeBinary
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import relationship, deferred
 from ..connection import Base
 from datetime import datetime
 
@@ -83,10 +83,14 @@ class ComplianceRecord(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     # Binary Storage for uploaded documents
-    rut_file_bytes = Column(LargeBinary, nullable=True)
-    cedula_file_bytes = Column(LargeBinary, nullable=True)
-    bank_file_bytes = Column(LargeBinary, nullable=True)
-    profile_photo_file_bytes = Column(LargeBinary, nullable=True)
+    rut_file_bytes = deferred(Column(LargeBinary, nullable=True))
+    cedula_file_bytes = deferred(Column(LargeBinary, nullable=True))
+    bank_file_bytes = deferred(Column(LargeBinary, nullable=True))
+    profile_photo_file_bytes = deferred(Column(LargeBinary, nullable=True))
+    rut_gcs_path = Column(String(500), nullable=True)
+    cedula_gcs_path = Column(String(500), nullable=True)
+    bank_gcs_path = Column(String(500), nullable=True)
+    profile_photo_gcs_path = Column(String(500), nullable=True)
     
     # Original Filenames and MIME Types
     rut_filename = Column(String(255), nullable=True)

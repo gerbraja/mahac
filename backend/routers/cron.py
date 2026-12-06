@@ -14,6 +14,7 @@ from backend.services.background_tasks import (
     run_sync_allied_commerces_job,
     run_sync_trm_job,
 )
+from backend.services.blob_migration_service import migrate_blobs_to_gcs
 from backend.utils.auth import get_current_user_optional
 
 router = APIRouter(prefix="/api/cron", tags=["Cloud Scheduler Crons"])
@@ -50,6 +51,13 @@ class FiscalClosingCronPayload(BaseModel):
     month: Optional[int] = Field(default=None, ge=1, le=12)
     emit_siigo: bool = True
     force: bool = False
+
+
+class MigrateBlobsCronPayload(BaseModel):
+    migrate_media: bool = True
+    migrate_kyc: bool = True
+    batch_size: int = Field(default=25, ge=1, le=200)
+    dry_run: bool = True
 
 
 @router.post("/sync-trm")
@@ -120,3 +128,33 @@ def cron_monthly_fiscal_closing(
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=f"Error en cierre fiscal mensual: {e}")
+
+
+@router.post("/migrate-blobs-to-gcs")
+def cron_migrate_blobs_to_gcs(
+    payload: Optional[MigrateBlobsCronPayload] = None,
+    migrate_media: bool = True,
+    migrate_kyc: bool = True,
+    batch_size: int = 25,
+    dry_run: bool = True,
+    db: Session = Depends(get_db),
+    _actor: Optional[User] = Depends(_verify_cron_or_superadmin),
+):
+    effective_media = payload.migrate_media if payload is not None else migrate_media
+    effective_kyc = payload.migrate_kyc if payload is not None else migrate_kyc
+    effective_batch = payload.batch_size if payload is not None else batch_size
+    effective_dry_run = payload.dry_run if payload is not None else dry_run
+
+    try:
+        return migrate_blobs_to_gcs(
+            db,
+            migrate_media=effective_media,
+            migrate_kyc=effective_kyc,
+            batch_size=effective_batch,
+            dry_run=effective_dry_run,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"Error migrando blobs a GCS: {e}")

@@ -10,12 +10,22 @@ from ..database.models.compliance_record import ComplianceRecord
 from ..utils.auth import get_current_user, verify_country_admin_scope
 from ..utils.rate_limit import limiter
 from ..services.kyc_ai_service import validate_documents_with_gemini
+from ..services.storage_service import (
+    StorageServiceError,
+    delete_blob,
+    download_bytes,
+    get_kyc_bucket,
+    is_gcs_kyc_enabled,
+    mime_to_extension,
+    upload_bytes,
+)
 import hmac
 import hashlib
 import logging
 import json
 import os
 import time
+import uuid
 
 router = APIRouter(
     prefix="/api/kyc",
@@ -30,6 +40,13 @@ UPLOAD_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "uplo
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 MAX_KYC_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
+
+KYC_DOC_SLOTS = {
+    "rut": ("rut_gcs_path", "rut_file_bytes", "rut_filename", "rut.pdf"),
+    "cedula": ("cedula_gcs_path", "cedula_file_bytes", "cedula_filename", "cedula.jpg"),
+    "bank": ("bank_gcs_path", "bank_file_bytes", "bank_filename", "bank_certificate.pdf"),
+    "photo": ("profile_photo_gcs_path", "profile_photo_file_bytes", "profile_photo_filename", "profile_photo.jpg"),
+}
 
 
 def _detect_safe_kyc_mime(content: bytes) -> Optional[str]:
@@ -275,11 +292,74 @@ async def validate_kyc_documents(
     record.input_bank_account_type = data.get("input_bank_account_type")
     record.input_bank_account_number = data.get("input_bank_account_number")
     
-    # Save the file bytes and metadata directly to the database columns (stateless & multi-instance safe)
-    record.rut_file_bytes = rut_content
-    record.cedula_file_bytes = cedula_content
-    record.bank_file_bytes = bank_content
-    record.profile_photo_file_bytes = profile_photo_content
+    old_gcs_paths = [
+        p
+        for p in (
+            record.rut_gcs_path,
+            record.cedula_gcs_path,
+            record.bank_gcs_path,
+            record.profile_photo_gcs_path,
+        )
+        if p
+    ]
+
+    try:
+        use_gcs = is_gcs_kyc_enabled()
+    except ValueError as cfg_err:
+        logger.critical("Insecure KYC GCS configuration: %s", cfg_err)
+        db.rollback()
+        raise HTTPException(status_code=500, detail="Configuración insegura de almacenamiento KYC.")
+
+    newly_uploaded_paths = []
+    kyc_bucket = None
+
+    if use_gcs:
+        try:
+            kyc_bucket = get_kyc_bucket()
+        except ValueError as cfg_err:
+            logger.critical("Insecure KYC GCS configuration: %s", cfg_err)
+            db.rollback()
+            raise HTTPException(status_code=500, detail="Configuración insegura de almacenamiento KYC.")
+
+        uploads_spec = (
+            ("rut", "rut_gcs_path", "rut_file_bytes", rut_content, rut_safe_mime),
+            ("cedula", "cedula_gcs_path", "cedula_file_bytes", cedula_content, cedula_safe_mime),
+            ("bank", "bank_gcs_path", "bank_file_bytes", bank_content, bank_safe_mime),
+            ("photo", "profile_photo_gcs_path", "profile_photo_file_bytes", profile_photo_content, photo_safe_mime),
+        )
+        try:
+            for doc_key, gcs_attr, bytes_attr, content_bytes, mime_t in uploads_spec:
+                object_name = f"kyc/{current_user.id}/{record.id}/{doc_key}_{uuid.uuid4().hex}{mime_to_extension(mime_t)}"
+                upload_bytes(
+                    bucket_name=kyc_bucket,
+                    object_name=object_name,
+                    content=content_bytes,
+                    content_type=mime_t,
+                    cache_control="private, no-store",
+                )
+                newly_uploaded_paths.append((gcs_attr, bytes_attr, object_name))
+        except StorageServiceError:
+            for _, _, uploaded_path in newly_uploaded_paths:
+                delete_blob(kyc_bucket, uploaded_path)
+            db.rollback()
+            raise HTTPException(
+                status_code=503,
+                detail="Error temporal al almacenar documentos KYC de forma segura.",
+            )
+
+        for gcs_attr, bytes_attr, object_name in newly_uploaded_paths:
+            setattr(record, gcs_attr, object_name)
+            setattr(record, bytes_attr, None)
+    else:
+        # Local development / tests without GCS enabled keep bytes in DB
+        record.rut_file_bytes = rut_content
+        record.cedula_file_bytes = cedula_content
+        record.bank_file_bytes = bank_content
+        record.profile_photo_file_bytes = profile_photo_content
+        record.rut_gcs_path = None
+        record.cedula_gcs_path = None
+        record.bank_gcs_path = None
+        record.profile_photo_gcs_path = None
     
     record.rut_filename = rut.filename
     record.cedula_filename = cedula.filename
@@ -318,8 +398,22 @@ async def validate_kyc_documents(
     # Keep user verified state as False during pending review
     current_user.is_kyc_verified = False
     
-    db.commit()
-    db.refresh(record)
+    uploaded_path_list = [path for _, _, path in newly_uploaded_paths]
+    try:
+        db.commit()
+        db.refresh(record)
+    except Exception:
+        db.rollback()
+        if use_gcs and kyc_bucket:
+            for uploaded_path in uploaded_path_list:
+                delete_blob(kyc_bucket, uploaded_path)
+        raise
+
+    if use_gcs and kyc_bucket and old_gcs_paths:
+        new_path_set = set(uploaded_path_list)
+        for old_path in old_gcs_paths:
+            if old_path not in new_path_set:
+                delete_blob(kyc_bucket, old_path)
     
     return {
         "status": "pending",
@@ -360,32 +454,39 @@ def get_kyc_document(
     if not has_valid_sig and not has_valid_user:
         raise HTTPException(status_code=403, detail="Acceso denegado a documento confidencial KYC")
         
-    # Retrieve bytes and metadata directly from the database columns
-    if doc_type == "rut":
-        file_bytes = record.rut_file_bytes
-        filename = record.rut_filename or "rut.pdf"
-    elif doc_type == "cedula":
-        file_bytes = record.cedula_file_bytes
-        filename = record.cedula_filename or "cedula.jpg"
-    elif doc_type == "bank":
-        file_bytes = record.bank_file_bytes
-        filename = record.bank_filename or "bank_certificate.pdf"
-    elif doc_type == "photo":
-        file_bytes = record.profile_photo_file_bytes
-        filename = record.profile_photo_filename or "profile_photo.jpg"
-    else:
+    if doc_type not in KYC_DOC_SLOTS:
         raise HTTPException(status_code=400, detail="Invalid document type")
-        
+
+    gcs_attr, bytes_attr, filename_attr, default_name = KYC_DOC_SLOTS[doc_type]
+    filename = getattr(record, filename_attr) or default_name
+    gcs_path = getattr(record, gcs_attr)
+    file_bytes = None
+
+    if gcs_path:
+        try:
+            kyc_bucket = get_kyc_bucket()
+            file_bytes = download_bytes(kyc_bucket, gcs_path)
+        except ValueError as cfg_err:
+            logger.critical("Insecure KYC GCS bucket config on read: %s", cfg_err)
+            raise HTTPException(status_code=500, detail="Configuración insegura de almacenamiento KYC.")
+        except StorageServiceError:
+            raise HTTPException(status_code=503, detail="Error temporal al recuperar documento KYC.")
+        if file_bytes is None:
+            file_bytes = getattr(record, bytes_attr)
+    else:
+        file_bytes = getattr(record, bytes_attr)
+
     if not file_bytes:
-        raise HTTPException(status_code=404, detail=f"Document of type '{doc_type}' is empty or not found in database")
+        raise HTTPException(status_code=404, detail=f"Document of type '{doc_type}' is empty or not found")
 
     safe_mime = _detect_safe_kyc_mime(bytes(file_bytes)) or "application/octet-stream"
     safe_name = os.path.basename(filename).replace('"', "").replace("\r", "").replace("\n", "") or "document"
-        
+
     headers = {
         "Content-Disposition": f'inline; filename="{safe_name}"',
         "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; sandbox",
         "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, no-store",
     }
     return Response(content=file_bytes, media_type=safe_mime, headers=headers)
 
