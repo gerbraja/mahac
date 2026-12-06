@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, status
+from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Request, status
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 from pydantic import BaseModel, Field, validator
@@ -15,12 +15,36 @@ from ..database.models.binary_global import BinaryGlobalMember
 from ..utils.websocket_manager import manager
 from ..database.models.honor_rank import HonorRank, UserHonor
 from ..utils.email_service import send_welcome_email
+from ..utils.rate_limit import limiter
 from passlib.context import CryptContext
 from ..utils.email_service import send_password_reset_email
 
 # Password handling
-# Password handling
 pwd_context = CryptContext(schemes=["argon2", "bcrypt"], deprecated="auto")
+
+
+def verify_user_password(plain_password: str, stored_hash: str) -> bool:
+    """Verify password with Argon2 (exact length) or legacy bcrypt (72 UTF-8 byte cap)."""
+    if not plain_password or not stored_hash:
+        return False
+    if stored_hash.startswith(("$2a$", "$2b$", "$2y$")):
+        candidate = plain_password.encode("utf-8")[:72].decode("utf-8", errors="ignore")
+    else:
+        candidate = plain_password
+    return bool(pwd_context.verify(candidate, stored_hash))
+
+
+def validate_new_password(password: str, field_label: str = "La contraseña") -> None:
+    if not password or len(password) < 6:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{field_label} debe tener al menos 6 caracteres.",
+        )
+    if len(password) > 72 or len(password.encode("utf-8")) > 72:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{field_label} es demasiado larga. Máximo 72 caracteres.",
+        )
 
 # Request Models
 class LoginData(BaseModel):
@@ -63,16 +87,14 @@ router = APIRouter(prefix="/auth", tags=["Auth"])
 # ... (omitted code) ...
 
 @router.post("/register")
-def register(data: RegisterData, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+@limiter.limit("5/minute")
+def register(request: Request, data: RegisterData, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
     """Register a user with all information at once."""
     try:
         # Validations
         if data.password != data.confirm_password:
             raise HTTPException(status_code=400, detail="Las contraseñas no coinciden")
-        if len(data.password) < 6:
-            raise HTTPException(status_code=400, detail="La contraseña debe tener al menos 6 caracteres")
-        if len(data.password) > 72:
-            raise HTTPException(status_code=400, detail="La contraseña es demasiado larga. Máximo 72 caracteres.")
+        validate_new_password(data.password, "La contraseña")
         if data.gender not in ["M", "F"]:
             raise HTTPException(status_code=400, detail="El género debe ser M o F")
 
@@ -444,7 +466,8 @@ def update_profile(data: UpdateProfileData, current_user: UserModel = Depends(ge
 
 
 @router.post("/login")
-def login(data: LoginData, db: Session = Depends(get_db)):
+@limiter.limit("10/minute")
+def login(request: Request, data: LoginData, db: Session = Depends(get_db)):
     try:
         # Find by username if provided, otherwise by email
         user = None
@@ -456,18 +479,25 @@ def login(data: LoginData, db: Session = Depends(get_db)):
         if not user:
             raise HTTPException(status_code=401, detail="Invalid credentials")
 
-        # Verify password (truncate to 72 bytes for compatibility)
-        password_to_verify = data.password[:72] if data.password else ''
-        stored_hash = getattr(user, 'password', '')
+        stored_hash = getattr(user, 'password', '') or ''
         
         try:
-            # passlib handles checking the hash type automatically (bcrypt or argon2)
-            valid = pwd_context.verify(password_to_verify, stored_hash)
+            valid = verify_user_password(data.password or '', stored_hash)
             if not valid:
                 raise HTTPException(status_code=401, detail="Invalid credentials")
+        except HTTPException:
+            raise
         except Exception:
             # Any verification error
             raise HTTPException(status_code=401, detail="Invalid credentials")
+
+        try:
+            if pwd_context.needs_update(stored_hash):
+                user.password = pwd_context.hash(data.password)
+                db.add(user)
+                db.commit()
+        except Exception:
+            db.rollback()
         
         
         # Include is_admin and roles in token for admin panel access (valid for 7 days)
@@ -512,16 +542,13 @@ def change_password(data: ChangePasswordData, current_user: UserModel = Depends(
     """Change user's access password."""
     
     # Verify current password
-    if not pwd_context.verify((data.current_password or "")[:72], current_user.password):
+    if not verify_user_password(data.current_password or "", current_user.password):
         raise HTTPException(
             status_code=401,
             detail="Contraseña actual incorrecta"
         )
 
-    if not data.new_password or len(data.new_password) < 6:
-        raise HTTPException(status_code=400, detail="La nueva contraseña debe tener al menos 6 caracteres.")
-    if len(data.new_password) > 72:
-        raise HTTPException(status_code=400, detail="La contraseña es demasiado larga. Máximo 72 caracteres.")
+    validate_new_password(data.new_password, "La nueva contraseña")
     
     # Hash new password
     try:
@@ -554,7 +581,7 @@ def set_transaction_pin(data: SetTransactionPinData, current_user: UserModel = D
     """Set or update user's transaction PIN."""
     
     # Verify current password
-    if not pwd_context.verify(data.current_password, current_user.password):
+    if not verify_user_password(data.current_password or "", current_user.password):
         raise HTTPException(
             status_code=401,
             detail="Contraseña actual incorrecta. Debes ingresar la contraseña con la que inicias sesión en la plataforma."
@@ -615,7 +642,8 @@ class ResetPasswordData(BaseModel):
 
 
 @router.post("/forgot-password")
-def forgot_password(data: ForgotPasswordData, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+@limiter.limit("5/minute")
+def forgot_password(request: Request, data: ForgotPasswordData, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
     """
     Request a password reset. Always returns success to avoid revealing
     whether an email is registered (security best practice).
@@ -648,7 +676,8 @@ def forgot_password(data: ForgotPasswordData, background_tasks: BackgroundTasks,
 
 
 @router.post("/reset-password")
-def reset_password(data: ResetPasswordData, db: Session = Depends(get_db)):
+@limiter.limit("5/minute")
+def reset_password(request: Request, data: ResetPasswordData, db: Session = Depends(get_db)):
     """Reset password using a valid, non-expired token."""
     if not data.token or not data.token.strip():
         raise HTTPException(status_code=400, detail="Token inválido o expirado.")
@@ -665,10 +694,7 @@ def reset_password(data: ResetPasswordData, db: Session = Depends(get_db)):
         db.commit()
         raise HTTPException(status_code=400, detail="El enlace de recuperación ha expirado. Por favor solicita uno nuevo.")
 
-    if not data.new_password or len(data.new_password) < 6:
-        raise HTTPException(status_code=400, detail="La nueva contraseña debe tener al menos 6 caracteres.")
-    if len(data.new_password) > 72:
-        raise HTTPException(status_code=400, detail="La contraseña es demasiado larga. Máximo 72 caracteres.")
+    validate_new_password(data.new_password, "La nueva contraseña")
         
     try:
         # Hash new password
@@ -696,7 +722,8 @@ class MagicTokenData(BaseModel):
     token: str
 
 @router.post("/magic-merchant")
-def magic_merchant_login(data: MagicTokenData, db: Session = Depends(get_db)):
+@limiter.limit("10/minute")
+def magic_merchant_login(request: Request, data: MagicTokenData, db: Session = Depends(get_db)):
     """
     Login endpoint for allied merchants using their magic link token.
     """

@@ -372,7 +372,7 @@ async def payments_webhook(request: Request, db: Session = Depends(get_db)):
                     process_successful_payment(db, tx.order_id, tx.id)
                 elif wompi_status in ("DECLINED", "VOIDED", "ERROR"):
                     order = db.query(Order).filter(Order.id == tx.order_id).with_for_update().first()
-                    if order:
+                    if order and order.payment_confirmed_at is None:
                         order.status = "failed"
                         db.add(order)
                         db.commit()
@@ -512,7 +512,7 @@ async def payments_webhook(request: Request, db: Session = Depends(get_db)):
             else:
                 if lower_status in {"failed", "declined", "cancelled"}:
                     order = db.query(Order).filter(Order.id == tx.order_id).with_for_update().first()
-                    if order:
+                    if order and order.payment_confirmed_at is None:
                         order.status = "failed"
                         db.add(order)
                         db.commit()
@@ -579,7 +579,9 @@ async def breb_webhook(request: Request, db: Session = Depends(get_db)):
     paid_events = {"payment_approved", "transaction_approved", "breb_paid"}
     if event_type in paid_events or payload.get("status", "").lower() == "approved":
         try:
-            process_successful_payment(db, order_id)
+            processed = process_successful_payment(db, order_id)
+            if not processed:
+                return {"status": "ignored", "reason": "Pago ya procesado"}
             return {"status": "ok", "order_id": order_id}
         except Exception as e:
             logger.error(f"❌ Error procesando pago Bre-B Orden #{order_id}: {e}")

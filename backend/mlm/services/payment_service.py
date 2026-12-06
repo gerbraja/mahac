@@ -1,3 +1,4 @@
+from datetime import datetime
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from backend.database.models.order import Order
@@ -196,7 +197,7 @@ def process_successful_payment(db: Session, order_id: int, transaction_id: int =
     # 1. Update Order Status
     # All orders start in 'en_preparacion' after payment
     order.status = "en_preparacion"
-    order.payment_confirmed_at = func.now()
+    order.payment_confirmed_at = datetime.utcnow()
     db.add(order)
     db.commit()
 

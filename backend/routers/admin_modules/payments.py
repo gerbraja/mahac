@@ -142,8 +142,12 @@ def approve_payment(
         )
         
     try:
-        process_successful_payment(db, tx.order_id, tx.id)
+        processed = process_successful_payment(db, tx.order_id, tx.id)
+        if not processed:
+            raise HTTPException(status_code=409, detail="Esta orden ya fue confirmada previamente.")
         return {"message": "Payment approved successfully"}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -330,13 +334,13 @@ def activate_user_manually(
                 "already_activated": True
              }
 
-        # Create Order
+        # Create Order as 'reservado' so process_successful_payment activates and confirms atomically
         new_order = Order(
             user_id=user.id,
             total_usd=product.price_usd,
             total_cop=product.price_local,
             total_pv=product.pv,
-            status="pagado",  # Will be moved to en_preparacion by process_successful_payment
+            status="reservado",
             shipping_type="delivery", # Default to delivery so it goes to shipments list
             shipping_address=user.address,
         )

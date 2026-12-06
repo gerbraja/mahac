@@ -165,7 +165,7 @@ async def update_order_status(
     if not getattr(current_user, "is_admin", False):
         raise HTTPException(status_code=403, detail="Solo administradores pueden actualizar estados de pedidos")
     
-    order = db.query(Order).filter(Order.id == order_id).first()
+    order = db.query(Order).filter(Order.id == order_id).with_for_update().first()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
     
@@ -180,17 +180,23 @@ async def update_order_status(
     
     # Actualizar estado
     old_status = order.status
+    was_confirmed = order.payment_confirmed_at is not None
+    should_distribute_commissions = (
+        payload.status in ["pendiente_envio", "enviado", "completado"]
+        and old_status == "reservado"
+        and not was_confirmed
+    )
     order.status = payload.status
     
     # Actualizar número de guía si se proporciona
     if payload.tracking_number:
         order.tracking_number = payload.tracking_number
     
-    # Actualizar timestamps según el estado
+    # Actualizar timestamps según el estado (y sellar payment_confirmed_at para evitar doble pago posterior)
     now = datetime.utcnow()
-    if payload.status == "pendiente_envio" and not order.payment_confirmed_at:
+    if payload.status in ["pendiente_envio", "enviado", "completado"] and not order.payment_confirmed_at:
         order.payment_confirmed_at = now
-    elif payload.status == "enviado" and not order.shipped_at:
+    if payload.status == "enviado" and not order.shipped_at:
         order.shipped_at = now
     elif payload.status == "completado" and not order.completed_at:
         order.completed_at = now
@@ -231,8 +237,8 @@ async def update_order_status(
             }
             send_order_invoice_email(order_data, user.email) # Sync call
 
-    # TRIGGER: Distribute commissions (Centralized Logic)
-    if payload.status in ["pendiente_envio", "enviado", "completado"] and old_status == "reservado":
+    # TRIGGER: Distribute commissions (Centralized Logic, once per order)
+    if should_distribute_commissions:
         try:
             is_activation = False
             total_pv = 0
@@ -277,7 +283,7 @@ def confirm_order_payment(
     if not getattr(current_user, "is_admin", False):
         raise HTTPException(status_code=403, detail="Not authorized")
 
-    order = db.query(Order).filter(Order.id == order_id).first()
+    order = db.query(Order).filter(Order.id == order_id).with_for_update().first()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
 
@@ -286,15 +292,19 @@ def confirm_order_payment(
         verify_country_admin_scope(current_user, order_user.country if order_user else None)
 
     if order.payment_confirmed_at is not None:
-        raise HTTPException(status_code=400, detail="Order payment already confirmed")
+        raise HTTPException(status_code=409, detail="Order payment already confirmed")
     
     from backend.mlm.services.payment_service import process_successful_payment
     try:
-        process_successful_payment(db, order_id)
+        processed = process_successful_payment(db, order_id)
+        if not processed:
+            raise HTTPException(status_code=409, detail="Order payment already confirmed")
         
         # Reload order to get new status
         db.refresh(order)
         return {"success": True, "new_status": order.status}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 

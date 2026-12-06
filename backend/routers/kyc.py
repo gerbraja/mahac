@@ -8,6 +8,7 @@ from ..database.connection import get_db
 from ..database.models.user import User
 from ..database.models.compliance_record import ComplianceRecord
 from ..utils.auth import get_current_user, verify_country_admin_scope
+from ..utils.rate_limit import limiter
 from ..services.kyc_ai_service import validate_documents_with_gemini
 import hmac
 import hashlib
@@ -105,6 +106,7 @@ def try_decrypt_pdf(content: bytes, password: str) -> bytes:
 # --- USER ENDPOINTS ---
 
 @router.post("/validate")
+@limiter.limit("5/minute")
 async def validate_kyc_documents(
     request: Request,
     rut: UploadFile = File(...),

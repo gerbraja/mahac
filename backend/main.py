@@ -2,10 +2,12 @@ from contextlib import asynccontextmanager
 import os
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from slowapi.errors import RateLimitExceeded
 
 from backend.database.connection import Base, engine
 from backend.database.schema_patches import run_startup_db_bootstrap
 from backend.services.background_tasks import start_background_tasks, stop_background_tasks
+from backend.utils.rate_limit import limiter, rate_limit_exceeded_handler
 from backend.routers.payments import router as payments_router
 from backend.routers import wallet
 from backend.routers import admin
@@ -39,6 +41,8 @@ app = FastAPI(
     openapi_url="/openapi.json" if ENABLE_API_DOCS else None,
     lifespan=lifespan,
 )
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, rate_limit_exceeded_handler)
 
 
 # Startup DB bootstrap and background workers moved to:
@@ -290,6 +294,10 @@ app.include_router(media_router.router, prefix="/api")
 print("DEBUG: [MAIN] Importing exchange_rates router...", flush=True)
 from backend.routers import exchange_rates as exchange_rates_router
 app.include_router(exchange_rates_router.router)
+
+print("DEBUG: [MAIN] Importing cron router...", flush=True)
+from backend.routers import cron as cron_router
+app.include_router(cron_router.router)
 
 print("DEBUG: [MAIN] All routers imported. Startup complete.", flush=True)
 

@@ -5,6 +5,7 @@ import logging
 from backend.database.connection import get_db
 from backend.database.models.media_file import MediaFile
 from backend.utils.auth import get_current_user
+from backend.utils.rate_limit import limiter
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +36,9 @@ def is_valid_file_signature(content: bytes, content_type: str) -> bool:
     return False
 
 @router.post("/upload")
+@limiter.limit("15/minute")
 async def upload_media_file(
+    request: Request,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
     current_user = Depends(get_current_user)

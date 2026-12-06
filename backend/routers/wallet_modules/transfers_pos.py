@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.security import OAuth2PasswordBearer
 from jose import jwt, JWTError
 from sqlalchemy.orm import Session
@@ -16,6 +16,7 @@ from backend.routers.wallet_modules.common import (
 )
 from backend.services.exchange_rate_service import ExchangeRateService
 from backend.utils.concurrency import lock_users_ordered, verify_transaction_pin
+from backend.utils.rate_limit import limiter
 
 router = APIRouter()
 
@@ -28,7 +29,8 @@ class TransferCreate(BaseModel):
 
 
 @router.get("/lookup_user")
-def lookup_user_for_transfer(query: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+@limiter.limit("20/minute")
+def lookup_user_for_transfer(request: Request, query: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     from fastapi import HTTPException
     target_user = _find_target_user_by_identifier(db, query)
     

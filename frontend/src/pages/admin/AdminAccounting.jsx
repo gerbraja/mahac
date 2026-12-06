@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { ResponsiveContainer, PieChart, Pie, Cell, Tooltip } from 'recharts';
 import { api } from '../../api/api';
 import { useAdmin } from '../../context/AdminContext';
+import ExchangeRateConfigCard from './components/ExchangeRateConfigCard';
 
 export default function AdminAccounting() {
     const { globalCountry } = useAdmin();
@@ -280,6 +281,9 @@ export default function AdminAccounting() {
                     <span>Rango del Periodo: {period_info.start_date} al {period_info.end_date}</span>
                 </div>
             </div>
+
+            {/* Tarjeta Centralizada de Tasas de Cambio (GET/PUT /api/exchange-rates) */}
+            <ExchangeRateConfigCard onUpdated={fetchAllData} />
 
             {/* Metricas Clave */}
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">

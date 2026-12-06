@@ -9,7 +9,7 @@ y también puede previsualizarse o ejecutarse desde el Panel Administrativo.
 """
 import calendar
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Dict, Any, List
 from sqlalchemy.orm import Session
 
@@ -19,6 +19,7 @@ from backend.database.models.merchant import Merchant, MerchantCredit
 from backend.database.models.physical_transaction import PhysicalTransaction
 from backend.database.models.monthly_fiscal_closing import MonthlyFiscalClosing
 from backend.services.siigo_service import emit_consolidated_monthly_invoice
+from backend.utils.timezone import bogota_datetime_to_utc_naive
 
 logger = logging.getLogger(__name__)
 
@@ -107,9 +108,12 @@ def calculate_5_step_cascade(
 
 
 def _get_month_bounds(year: int, month: int):
-    last_day = calendar.monthrange(year, month)[1]
-    start_dt = datetime(year, month, 1, 0, 0, 0)
-    end_dt = datetime(year, month, last_day, 23, 59, 59)
+    start_dt = bogota_datetime_to_utc_naive(year, month, 1, 0, 0, 0)
+    if month == 12:
+        next_month_start = bogota_datetime_to_utc_naive(year + 1, 1, 1, 0, 0, 0)
+    else:
+        next_month_start = bogota_datetime_to_utc_naive(year, month + 1, 1, 0, 0, 0)
+    end_dt = next_month_start - timedelta(microseconds=1)
     period_key = f"{year:04d}-{month:02d}"
     return start_dt, end_dt, period_key
 
