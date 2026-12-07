@@ -7,6 +7,8 @@ COPY package.json package-lock.json ./
 RUN npm ci
 
 COPY . .
+ARG VITE_API_BASE=https://api.tuempresainternacional.com
+ENV VITE_API_BASE=${VITE_API_BASE}
 ENV NODE_OPTIONS=--max-old-space-size=3072
 RUN npm run build
 
