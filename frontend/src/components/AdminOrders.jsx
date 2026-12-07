@@ -1,21 +1,30 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { api } from '../api/api';
+import { useAdmin } from '../context/AdminContext';
+import PaginationBar from './common/PaginationBar';
 
 const AdminOrders = () => {
+    const { globalCountry } = useAdmin();
     const [orders, setOrders] = useState([]);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState('');
     const [filterStatus, setFilterStatus] = useState('all');
+    const [statusCounts, setStatusCounts] = useState({});
+    const [offset, setOffset] = useState(0);
+    const [pageSize, setPageSize] = useState(25);
+    const [total, setTotal] = useState(0);
     const [selectedOrder, setSelectedOrder] = useState(null);
     const [showModal, setShowModal] = useState(false);
     const [newStatus, setNewStatus] = useState('');
     const [trackingNumber, setTrackingNumber] = useState('');
     const [selectedOrderIds, setSelectedOrderIds] = useState(new Set());
-    const [filterProduct, setFilterProduct] = useState(''); 
+    const [searchInput, setSearchInput] = useState('');
+    const [appliedSearch, setAppliedSearch] = useState('');
     const [pickupPoints, setPickupPoints] = useState([]);
     const [showBatchModal, setShowBatchModal] = useState(false);
     const [batchPickupPointId, setBatchPickupPointId] = useState('');
     const [batchMasterTracking, setBatchMasterTracking] = useState('');
+    const prevCountryRef = useRef(globalCountry);
 
     const statusLabels = {
         reservado: 'Reservado',
@@ -43,9 +52,19 @@ const AdminOrders = () => {
     };
 
     useEffect(() => {
-        fetchOrders();
         fetchPickupPoints();
     }, []);
+
+    useEffect(() => {
+        if (prevCountryRef.current !== globalCountry) {
+            prevCountryRef.current = globalCountry;
+            if (offset !== 0) {
+                setOffset(0);
+                return;
+            }
+        }
+        fetchOrders(offset, filterStatus, appliedSearch, pageSize);
+    }, [globalCountry, filterStatus, appliedSearch, offset, pageSize]);
 
     const fetchPickupPoints = async () => {
         try {
@@ -255,15 +274,51 @@ const AdminOrders = () => {
         }
     };
 
-    const fetchOrders = async () => {
+    const fetchOrders = async (
+        targetOffset = offset,
+        targetStatus = filterStatus,
+        targetSearch = appliedSearch,
+        targetLimit = pageSize
+    ) => {
+        setLoading(true);
         try {
-            const response = await api.get('/api/orders/');
-            setOrders(response.data);
-            setLoading(false);
+            const params = new URLSearchParams();
+            params.append('paginated', 'true');
+            params.append('limit', String(targetLimit));
+            params.append('offset', String(targetOffset));
+            if (targetStatus && targetStatus !== 'all') params.append('status', targetStatus);
+            if (targetSearch && targetSearch.trim()) params.append('search', targetSearch.trim());
+            if (globalCountry && globalCountry !== 'Todos') params.append('country', globalCountry);
+
+            const response = await api.get(`/api/orders/?${params.toString()}`);
+            const data = response.data;
+            if (Array.isArray(data)) {
+                setOrders(data);
+                setTotal(data.length);
+            } else {
+                setOrders(data.items || []);
+                setTotal(Number(data.total || 0));
+                if (data.status_counts) {
+                    setStatusCounts(data.status_counts);
+                }
+            }
+            setSelectedOrderIds(new Set());
+            setError('');
         } catch (error) {
             console.error('Error fetching orders:', error);
             setError(`Error: ${error.message} ${error.response ? '- ' + JSON.stringify(error.response.data) : ''}`);
+        } finally {
             setLoading(false);
+        }
+    };
+
+    const handleSearchSubmit = (e) => {
+        e.preventDefault();
+        if (offset !== 0) setOffset(0);
+        if (appliedSearch !== searchInput) {
+            setAppliedSearch(searchInput);
+        } else if (offset === 0) {
+            fetchOrders(0, filterStatus, searchInput, pageSize);
         }
     };
 
@@ -323,22 +378,7 @@ const AdminOrders = () => {
     };
 
     const handleBulkCleanup = async () => {
-        // 7 days in milliseconds
-        const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
-        const now = new Date().getTime();
-
-        // Optional: Still do client-side check to give a better confirmation message count
-        const ordersToDelete = orders.filter(order => {
-            const orderTime = new Date(order.created_at).getTime();
-            return order.status === 'reservado' && (now - orderTime > SEVEN_DAYS_MS);
-        });
-
-        if (ordersToDelete.length === 0) {
-            alert('No se encontraron pedidos "Reservados" con más de 7 días de antigüedad.');
-            return;
-        }
-
-        if (!window.confirm(`⚠️ ADVERTENCIA ⚠️\n\nSe detectaron ${ordersToDelete.length} pedidos ANTIGUOS (más de 7 días) sin pagar.\n\n¿Deseas ELIMINARLOS todos masivamente? Esta acción NO se puede deshacer.`)) return;
+        if (!window.confirm('⚠️ ADVERTENCIA ⚠️\n\nSe eliminarán del servidor todos los pedidos "Reservados" con más de 7 días de antigüedad sin pago confirmado.\n\n¿Deseas continuar? Esta acción NO se puede deshacer.')) return;
 
         // Simple loading feedback
         const originalText = document.getElementById('btn-cleanup')?.innerText;
@@ -360,17 +400,7 @@ const AdminOrders = () => {
         }
     };
 
-    const filteredOrders = orders.filter(order => {
-        // 1. Filter by Status
-        const matchStatus = filterStatus === 'all' || order.status === filterStatus;
-
-        // 2. Filter by Product Name (if search term exists)
-        const matchProduct = filterProduct === '' || order.items.some(item =>
-            item.product_name.toLowerCase().includes(filterProduct.toLowerCase())
-        );
-
-        return matchStatus && matchProduct;
-    });
+    const currentOrders = orders;
 
     const formatDate = (dateString) => {
         if (!dateString) return 'N/A';
@@ -391,7 +421,7 @@ const AdminOrders = () => {
         }).format(amount);
     };
 
-    if (loading) {
+    if (loading && orders.length === 0 && Object.keys(statusCounts).length === 0) {
         return (
             <div className="flex justify-center items-center h-64">
                 <div className="text-xl">Cargando pedidos...</div>
@@ -404,7 +434,7 @@ const AdminOrders = () => {
             <div className="p-8 text-center">
                 <div className="text-red-600 text-xl font-bold mb-4">⚠️ {error}</div>
                 <button
-                    onClick={fetchOrders}
+                    onClick={() => fetchOrders(offset, filterStatus, appliedSearch, pageSize)}
                     className="bg-blue-600 text-white px-4 py-2 rounded hover:bg-blue-700"
                 >
                     Reintentar
@@ -421,24 +451,30 @@ const AdminOrders = () => {
             <div className="mb-6 flex flex-wrap justify-between items-center gap-4">
                 <div className="flex gap-2 flex-wrap">
                     <button
-                        onClick={() => setFilterStatus('all')}
+                        onClick={() => {
+                            setOffset(0);
+                            setFilterStatus('all');
+                        }}
                         className={`px-4 py-2 rounded-lg font-medium transition ${filterStatus === 'all'
                             ? 'bg-blue-600 text-white'
                             : 'bg-gray-200 text-gray-700 hover:bg-gray-300'
                             }`}
                     >
-                        Todos ({orders.length})
+                        Todos ({statusCounts.all ?? total})
                     </button>
                     {Object.entries(statusLabels).map(([status, label]) => (
                         <button
                             key={status}
-                            onClick={() => setFilterStatus(status)}
+                            onClick={() => {
+                                setOffset(0);
+                                setFilterStatus(status);
+                            }}
                             className={`px-4 py-2 rounded-lg font-medium transition ${filterStatus === status
                                 ? 'bg-blue-600 text-white'
                                 : 'bg-gray-200 text-gray-700 hover:bg-gray-300'
                                 }`}
                         >
-                            {label} ({orders.filter(o => o.status === status).length})
+                            {label} ({statusCounts[status] ?? 0})
                         </button>
                     ))}
                 </div>
@@ -469,21 +505,40 @@ const AdminOrders = () => {
                 </button>
             </div>
 
-            {/* Buscador de Productos */}
-            <div className="mb-4">
-                <div className="relative">
+            {/* Buscador en Servidor */}
+            <form onSubmit={handleSearchSubmit} className="mb-4 flex flex-wrap gap-2">
+                <div className="relative flex-1 min-w-[240px]">
                     <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
                         <span className="text-gray-500">🔍</span>
                     </div>
                     <input
                         type="text"
-                        placeholder="Buscar por nombre de producto (ej: Franquicia)..."
-                        value={filterProduct}
-                        onChange={(e) => setFilterProduct(e.target.value)}
-                        className="pl-10 block w-full border-gray-300 rounded-md shadow-sm focus:ring-blue-500 focus:border-blue-500 sm:text-sm py-2 border"
+                        placeholder="Buscar por #ID, producto, cliente, email o guía..."
+                        value={searchInput}
+                        onChange={(e) => setSearchInput(e.target.value)}
+                        className="pl-10 pr-3 block w-full border-gray-300 rounded-md shadow-sm focus:ring-blue-500 focus:border-blue-500 sm:text-sm py-2 border"
                     />
                 </div>
-            </div>
+                <button
+                    type="submit"
+                    className="px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700 transition text-sm font-medium"
+                >
+                    Buscar
+                </button>
+                {(searchInput || appliedSearch) && (
+                    <button
+                        type="button"
+                        onClick={() => {
+                            setSearchInput('');
+                            setAppliedSearch('');
+                            setOffset(0);
+                        }}
+                        className="px-4 py-2 bg-gray-200 text-gray-700 rounded-md hover:bg-gray-300 transition text-sm font-medium"
+                    >
+                        Limpiar
+                    </button>
+                )}
+            </form>
 
             {/* Tabla de pedidos */}
             <div className="bg-white rounded-lg shadow overflow-hidden">
@@ -494,8 +549,8 @@ const AdminOrders = () => {
                                 <th className="px-6 py-3 text-left">
                                     <input
                                         type="checkbox"
-                                        onChange={() => handleSelectAll(filteredOrders)}
-                                        checked={filteredOrders.length > 0 && selectedOrderIds.size === filteredOrders.length}
+                                        onChange={() => handleSelectAll(currentOrders)}
+                                        checked={currentOrders.length > 0 && selectedOrderIds.size === currentOrders.length}
                                         className="w-4 h-4 text-blue-600 border-gray-300 rounded focus:ring-blue-500"
                                     />
                                 </th>
@@ -511,14 +566,20 @@ const AdminOrders = () => {
                             </tr>
                         </thead>
                         <tbody className="bg-white divide-y divide-gray-200">
-                            {filteredOrders.length === 0 ? (
+                            {loading ? (
                                 <tr>
-                                    <td colSpan="9" className="px-6 py-4 text-center text-gray-500">
+                                    <td colSpan="10" className="px-6 py-6 text-center text-gray-500">
+                                        Cargando pedidos...
+                                    </td>
+                                </tr>
+                            ) : currentOrders.length === 0 ? (
+                                <tr>
+                                    <td colSpan="10" className="px-6 py-6 text-center text-gray-500">
                                         No hay pedidos para mostrar
                                     </td>
                                 </tr>
                             ) : (
-                                filteredOrders.map((order) => (
+                                currentOrders.map((order) => (
                                     <tr key={order.id} className="hover:bg-gray-50">
                                         <td className="px-6 py-4 whitespace-nowrap">
                                             <input
@@ -593,6 +654,18 @@ const AdminOrders = () => {
                         </tbody>
                     </table>
                 </div>
+                <PaginationBar
+                    total={total}
+                    limit={pageSize}
+                    offset={offset}
+                    loading={loading}
+                    itemLabel="pedidos"
+                    onPageChange={(nextOffset) => setOffset(nextOffset)}
+                    onLimitChange={(nextLimit) => {
+                        setPageSize(nextLimit);
+                        setOffset(0);
+                    }}
+                />
             </div>
 
             {/* Modal de gestión de pedido */}

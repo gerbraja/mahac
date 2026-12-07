@@ -4,6 +4,7 @@ import SimpleErrorBoundary from '../../components/SimpleErrorBoundary';
 import EarningsCard from '../../components/dashboard/EarningsCard';
 import WithdrawalModal from './components/WithdrawalModal';
 import TransferModal from './components/TransferModal';
+import PaginationBar from '../../components/common/PaginationBar';
 
 // Componente para animar números
 const AnimatedNumber = ({ value }) => {
@@ -44,12 +45,39 @@ const WalletView = () => {
     const [showWithdrawalModal, setShowWithdrawalModal] = useState(false);
     const [withdrawalModalTab, setWithdrawalModalTab] = useState('withdraw');
     const [transferHistory, setTransferHistory] = useState([]);
+    const [transferTotal, setTransferTotal] = useState(0);
+    const [transferOffset, setTransferOffset] = useState(0);
+    const [transferLimit, setTransferLimit] = useState(20);
+    const [transferLoading, setTransferLoading] = useState(false);
+    const [historySubTab, setHistorySubTab] = useState('transfers');
+
+    const LEDGER_ACCOUNT_LABELS = {
+        user_verified: '🏦 Banco',
+        user_vault: '🔒 Caja Fuerte',
+        user_available: '⏳ Disponible',
+        user_purchase: '🎁 Bolsa Fidelización',
+        user_crypto: '🪙 Cripto',
+    };
+
+    // Libro Mayor (Extracto inmutable paginado)
+    const [ledgerEntries, setLedgerEntries] = useState([]);
+    const [ledgerTotal, setLedgerTotal] = useState(0);
+    const [ledgerOffset, setLedgerOffset] = useState(0);
+    const [ledgerLimit, setLedgerLimit] = useState(20);
+    const [ledgerAccount, setLedgerAccount] = useState('');
+    const [ledgerLoading, setLedgerLoading] = useState(false);
+    const [ledgerError, setLedgerError] = useState(null);
 
     // Retenciones
     const [certYear, setCertYear] = useState(new Date().getFullYear() - 1);
     const [certData, setCertData] = useState(null);
     const [certLoading, setCertLoading] = useState(false);
     const [certError, setCertError] = useState(null);
+    const [withholdingRows, setWithholdingRows] = useState([]);
+    const [withholdingTotal, setWithholdingTotal] = useState(0);
+    const [withholdingOffset, setWithholdingOffset] = useState(0);
+    const [withholdingLimit, setWithholdingLimit] = useState(20);
+    const [withholdingLoading, setWithholdingLoading] = useState(false);
 
     useEffect(() => {
         console.log("APP VERSION: WALLET_COP_FIXED_V3"); // Cache Buster
@@ -74,10 +102,82 @@ const WalletView = () => {
 
     const [errorMsg, setErrorMsg] = useState(null);
 
+    const fetchTransfers = async (nextOffset = transferOffset, nextLimit = transferLimit) => {
+        setTransferLoading(true);
+        try {
+            const transferRes = await api.get('/api/wallet/transfers/history', {
+                params: { paginated: true, limit: nextLimit, offset: nextOffset }
+            });
+            const data = transferRes.data;
+            if (Array.isArray(data)) {
+                setTransferHistory(data);
+                setTransferTotal(data.length);
+            } else {
+                setTransferHistory(data.items || []);
+                setTransferTotal(Number(data.total || 0));
+            }
+        } catch (tErr) {
+            console.warn("Could not fetch transfer history", tErr);
+            setTransferHistory([]);
+            setTransferTotal(0);
+        } finally {
+            setTransferLoading(false);
+        }
+    };
+
+    const fetchLedger = async (
+        nextOffset = ledgerOffset,
+        nextLimit = ledgerLimit,
+        nextAccount = ledgerAccount
+    ) => {
+        setLedgerLoading(true);
+        setLedgerError(null);
+        try {
+            const params = { limit: nextLimit, offset: nextOffset };
+            if (nextAccount) params.account_code = nextAccount;
+            const res = await api.get('/api/ledger/my-entries', { params });
+            setLedgerEntries(res.data?.entries || []);
+            setLedgerTotal(Number(res.data?.total || 0));
+        } catch (err) {
+            console.warn("Could not fetch ledger entries", err);
+            setLedgerError(err.response?.data?.detail || 'Error al cargar el Libro Mayor.');
+            setLedgerEntries([]);
+        } finally {
+            setLedgerLoading(false);
+        }
+    };
+
+    const fetchWithholdingHistory = async (
+        nextOffset = withholdingOffset,
+        nextLimit = withholdingLimit
+    ) => {
+        setWithholdingLoading(true);
+        try {
+            const res = await api.get('/api/wallet/withholding/history', {
+                params: { paginated: true, limit: nextLimit, offset: nextOffset }
+            });
+            const data = res.data;
+            if (Array.isArray(data)) {
+                setWithholdingRows(data);
+                setWithholdingTotal(data.length);
+            } else {
+                setWithholdingRows(data.items || []);
+                setWithholdingTotal(Number(data.total || 0));
+            }
+        } catch (err) {
+            console.warn("Could not fetch withholding history", err);
+            setWithholdingRows([]);
+        } finally {
+            setWithholdingLoading(false);
+        }
+    };
+
     const fetchData = async () => {
         try {
             setErrorMsg(null);
-            const res = await api.get('/api/wallet/summary');
+            const res = await api.get('/api/wallet/summary', {
+                params: { tx_limit: 50, tx_offset: 0 }
+            });
             setWalletData(res.data);
 
             // Fetch withdrawal status
@@ -88,14 +188,7 @@ const WalletView = () => {
                 console.warn("Could not fetch withdrawal status", wErr);
             }
 
-            // Fetch transfer history
-            try {
-                const transferRes = await api.get('/api/wallet/transfers/history');
-                setTransferHistory(transferRes.data || []);
-            } catch (tErr) {
-                console.warn("Could not fetch transfer history", tErr);
-                setTransferHistory([]);
-            }
+            await fetchTransfers(transferOffset, transferLimit);
         } catch (error) {
             console.error("Error fetching wallet data:", error);
             setErrorMsg(error.response?.data?.detail || error.message || "Unknown error");
@@ -512,7 +605,7 @@ const WalletView = () => {
                                 gradient="bg-gradient-to-br from-emerald-400 to-green-600"
                                 customStyle={{ background: 'linear-gradient(135deg, #34d399 0%, #059669 100%)' }}
                                 description={`Incluye Quick Start ($${earnings.sponsorship?.total || 0}) + Matching`}
-                                onClick={() => setActiveTab('history')}
+                                onClick={() => { setHistorySubTab('commissions'); setActiveTab('history'); }}
                             />
 
                             {/* 2. Binary Global Card */}
@@ -525,7 +618,7 @@ const WalletView = () => {
                                 gradient="bg-gradient-to-br from-red-500 to-pink-600"
                                 customStyle={{ background: 'linear-gradient(135deg, #ef4444 0%, #db2777 100%)' }}
                                 description="Ciclos y bonos directos"
-                                onClick={() => setActiveTab('history')}
+                                onClick={() => { setHistorySubTab('commissions'); setActiveTab('history'); }}
                             />
 
                             {/* 3. Binary Millionaire Card */}
@@ -538,7 +631,7 @@ const WalletView = () => {
                                 gradient="bg-gradient-to-br from-blue-400 to-cyan-500"
                                 customStyle={{ background: 'linear-gradient(135deg, #60a5fa 0%, #06b6d4 100%)' }}
                                 description="Posicionamiento automático"
-                                onClick={() => setActiveTab('history')}
+                                onClick={() => { setHistorySubTab('commissions'); setActiveTab('history'); }}
                             />
 
                             {/* 4. Forced Matrix Card */}
@@ -551,7 +644,7 @@ const WalletView = () => {
                                 gradient="bg-gradient-to-br from-yellow-400 to-orange-500"
                                 customStyle={{ background: 'linear-gradient(135deg, #facc15 0%, #f97316 100%)' }}
                                 description="Matriz 3x3 progresiva"
-                                onClick={() => setActiveTab('history')}
+                                onClick={() => { setHistorySubTab('commissions'); setActiveTab('history'); }}
                             />
                         </div>
                     </div>
@@ -569,7 +662,10 @@ const WalletView = () => {
                                 🎁 Mis Premios (Activos)
                             </button>
                             <button
-                                onClick={() => setActiveTab('history')}
+                                onClick={() => {
+                                    setActiveTab('history');
+                                    fetchTransfers(transferOffset, transferLimit);
+                                }}
                                 className={`pb-4 px-2 font-medium transition-all whitespace-nowrap ${activeTab === 'history'
                                     ? 'text-blue-600 border-b-2 border-blue-600'
                                     : 'text-gray-500 hover:text-gray-700'
@@ -579,8 +675,21 @@ const WalletView = () => {
                             </button>
                             <button
                                 onClick={() => {
+                                    setActiveTab('ledger');
+                                    fetchLedger(ledgerOffset, ledgerLimit, ledgerAccount);
+                                }}
+                                className={`pb-4 px-2 font-medium transition-all whitespace-nowrap ${activeTab === 'ledger'
+                                    ? 'text-emerald-600 border-b-2 border-emerald-600'
+                                    : 'text-gray-500 hover:text-gray-700'
+                                    }`}
+                            >
+                                📒 Libro Mayor
+                            </button>
+                            <button
+                                onClick={() => {
                                     setActiveTab('retenciones');
                                     fetchCertificate(certYear);
+                                    fetchWithholdingHistory(withholdingOffset, withholdingLimit);
                                 }}
                                 className={`pb-4 px-2 font-medium transition-all whitespace-nowrap ${activeTab === 'retenciones'
                                     ? 'text-orange-600 border-b-2 border-orange-500'
@@ -648,53 +757,265 @@ const WalletView = () => {
                         )}
 
                         {activeTab === 'history' && (() => {
-                            const combinedTransactions = [
+                            const commissionTransactions = [
                                 ...(earnings.unilevel?.transactions || []),
                                 ...(earnings.binary_global?.transactions || []),
                                 ...(earnings.binary_millionaire?.transactions || []),
                                 ...(earnings.forced_matrix?.transactions || []),
-                                ...(earnings.sponsorship?.transactions || []),
-                                ...(transferHistory || [])
+                                ...(earnings.global_pool?.transactions || []),
+                                ...(earnings.sponsorship?.transactions || [])
                             ].sort((a, b) => new Date(b.date || b.created_at) - new Date(a.date || a.created_at));
 
                             return (
-                                <div className="divide-y divide-gray-50 animate-fade-in">
-                                    {combinedTransactions.length === 0 ? (
-                                        <div className="p-8 text-center text-gray-400">
-                                            No hay transacciones recientes para mostrar
+                                <div className="animate-fade-in">
+                                    <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+                                        <div className="flex gap-2">
+                                            <button
+                                                type="button"
+                                                onClick={() => setHistorySubTab('transfers')}
+                                                className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition ${
+                                                    historySubTab === 'transfers'
+                                                        ? 'bg-blue-600 text-white shadow-sm'
+                                                        : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
+                                                }`}
+                                            >
+                                                🔄 Transferencias ({transferTotal})
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => setHistorySubTab('commissions')}
+                                                className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition ${
+                                                    historySubTab === 'commissions'
+                                                        ? 'bg-blue-600 text-white shadow-sm'
+                                                        : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
+                                                }`}
+                                            >
+                                                💰 Comisiones Recientes ({commissionTransactions.length})
+                                            </button>
+                                        </div>
+
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                setActiveTab('ledger');
+                                                fetchLedger(ledgerOffset, ledgerLimit, ledgerAccount);
+                                            }}
+                                            className="text-xs font-semibold text-emerald-700 hover:text-emerald-800 bg-emerald-50 px-3 py-1.5 rounded-lg border border-emerald-200 transition"
+                                        >
+                                            📒 Ver Extracto Completo en Libro Mayor →
+                                        </button>
+                                    </div>
+
+                                    {historySubTab === 'transfers' ? (
+                                        <div className="border border-gray-100 rounded-xl overflow-hidden">
+                                            <div className="divide-y divide-gray-50">
+                                                {transferLoading ? (
+                                                    <div className="p-8 text-center text-gray-400">
+                                                        Cargando transferencias...
+                                                    </div>
+                                                ) : transferHistory.length === 0 ? (
+                                                    <div className="p-8 text-center text-gray-400">
+                                                        No hay transferencias registradas aún
+                                                    </div>
+                                                ) : (
+                                                    transferHistory.map((tx) => (
+                                                        <div key={tx.id} className="p-4 flex items-center justify-between hover:bg-gray-50 transition">
+                                                            <div className="flex items-center gap-4">
+                                                                <div className={`w-10 h-10 rounded-full flex items-center justify-center font-bold text-sm ${
+                                                                    tx.type === 'transfer_sent' ? 'bg-red-50 text-red-600' : 'bg-blue-50 text-blue-600'
+                                                                }`}>
+                                                                    {tx.type === 'transfer_sent' ? 'OUT' : 'IN'}
+                                                                </div>
+                                                                <div>
+                                                                    <p className="text-sm font-semibold text-gray-800">
+                                                                        {tx.type === 'transfer_sent'
+                                                                            ? `Transferencia enviada a @${tx.counterparty}`
+                                                                            : `Transferencia recibida de @${tx.counterparty}`}
+                                                                    </p>
+                                                                    <p className="text-xs text-gray-400">
+                                                                        {tx.date ? new Date(tx.date).toLocaleString('es-CO') : '—'} • {tx.transfer_type || 'p2p'}
+                                                                    </p>
+                                                                </div>
+                                                            </div>
+                                                            <span className={`font-bold flex items-center ${tx.type === 'transfer_sent' ? 'text-red-500' : 'text-green-600'}`}>
+                                                                {tx.type === 'transfer_sent' ? '-' : '+'} ${Number(tx.amount || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                                            </span>
+                                                        </div>
+                                                    ))
+                                                )}
+                                            </div>
+                                            <PaginationBar
+                                                total={transferTotal}
+                                                limit={transferLimit}
+                                                offset={transferOffset}
+                                                loading={transferLoading}
+                                                pageSizeOptions={[10, 20, 50, 100]}
+                                                itemLabel="transferencias"
+                                                onPageChange={(nextOffset) => {
+                                                    setTransferOffset(nextOffset);
+                                                    fetchTransfers(nextOffset, transferLimit);
+                                                }}
+                                                onLimitChange={(nextLimit) => {
+                                                    setTransferLimit(nextLimit);
+                                                    setTransferOffset(0);
+                                                    fetchTransfers(0, nextLimit);
+                                                }}
+                                            />
                                         </div>
                                     ) : (
-                                        combinedTransactions.slice(0, 50).map((tx, idx) => (
-                                            <div key={idx} className="p-4 flex items-center justify-between hover:bg-gray-50 transition">
-                                                <div className="flex items-center gap-4">
-                                                    <div className={`w-10 h-10 rounded-full flex items-center justify-center font-bold text-sm ${
-                                                        tx.type === 'transfer_sent' ? 'bg-red-50 text-red-600' : 'bg-blue-50 text-blue-600'
-                                                    }`}>
-                                                        {tx.type === 'transfer_sent' ? 'OUT' : 'IN'}
-                                                    </div>
-                                                    <div>
-                                                        <p className="text-sm font-semibold text-gray-800">
-                                                            {tx.type === 'transfer_sent' ? `Transferencia enviada a @${tx.counterparty}` :
-                                                             tx.type === 'transfer_received' ? `Transferencia recibida de @${tx.counterparty}` :
-                                                             tx.new_member_name ? `Bono Patrocinio: ${tx.new_member_name}` :
-                                                             tx.matrix_level ? `Matriz Nivel ${tx.matrix_level}` :
-                                                             tx.type ? `Bono ${tx.type}` :
-                                                             `Comisión Venta $${tx.sale_amount || '?'}`}
-                                                        </p>
-                                                        <p className="text-xs text-gray-400">
-                                                            {new Date(tx.date || tx.created_at).toLocaleDateString('es-CO')}
-                                                        </p>
-                                                    </div>
+                                        <div className="divide-y divide-gray-50">
+                                            {commissionTransactions.length === 0 ? (
+                                                <div className="p-8 text-center text-gray-400">
+                                                    No hay comisiones recientes para mostrar
                                                 </div>
-                                                <span className={`font-bold flex items-center ${tx.type === 'transfer_sent' ? 'text-red-500' : 'text-green-600'}`}>
-                                                    {tx.type === 'transfer_sent' ? '-' : '+'} <AnimatedNumber value={tx.amount || tx.commission_amount || 0} />
-                                                </span>
-                                            </div>
-                                        ))
+                                            ) : (
+                                                commissionTransactions.slice(0, 50).map((tx, idx) => (
+                                                    <div key={idx} className="p-4 flex items-center justify-between hover:bg-gray-50 transition">
+                                                        <div className="flex items-center gap-4">
+                                                            <div className="w-10 h-10 rounded-full flex items-center justify-center font-bold text-sm bg-blue-50 text-blue-600">
+                                                                IN
+                                                            </div>
+                                                            <div>
+                                                                <p className="text-sm font-semibold text-gray-800">
+                                                                    {tx.new_member_name ? `Bono Patrocinio: ${tx.new_member_name}` :
+                                                                     tx.matrix_level ? `Matriz Nivel ${tx.matrix_level}` :
+                                                                     tx.rank ? `Pool Global (${tx.rank})` :
+                                                                     tx.type ? `Bono ${tx.type}` :
+                                                                     `Comisión Venta $${tx.sale_amount || '?'}`}
+                                                                </p>
+                                                                <p className="text-xs text-gray-400">
+                                                                    {tx.date ? new Date(tx.date).toLocaleDateString('es-CO') : '—'}
+                                                                </p>
+                                                            </div>
+                                                        </div>
+                                                        <span className="font-bold flex items-center text-green-600">
+                                                            + <AnimatedNumber value={Number(tx.amount || tx.commission_amount || 0)} />
+                                                        </span>
+                                                    </div>
+                                                ))
+                                            )}
+                                        </div>
                                     )}
                                 </div>
                             );
                         })()}
+
+                        {activeTab === 'ledger' && (
+                            <div className="animate-fade-in">
+                                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4 p-4 bg-emerald-50 border border-emerald-200 rounded-xl">
+                                    <div>
+                                        <h3 className="text-base font-bold text-emerald-900">📒 Extracto Inmutable de Libro Mayor</h3>
+                                        <p className="text-xs text-emerald-700">Registro contable auditado en partida doble con trazabilidad exacta de saldos.</p>
+                                    </div>
+                                    <select
+                                        value={ledgerAccount}
+                                        onChange={(e) => {
+                                            const nextAcc = e.target.value;
+                                            setLedgerAccount(nextAcc);
+                                            setLedgerOffset(0);
+                                            fetchLedger(0, ledgerLimit, nextAcc);
+                                        }}
+                                        className="border border-emerald-300 rounded-lg px-3 py-2 text-xs font-semibold bg-white text-slate-800"
+                                    >
+                                        <option value="">Todas las cuentas</option>
+                                        <option value="user_verified">🏦 Banco</option>
+                                        <option value="user_vault">🔒 Caja Fuerte</option>
+                                        <option value="user_available">⏳ Disponible</option>
+                                        <option value="user_purchase">🎁 Bolsa Fidelización</option>
+                                        <option value="user_crypto">🪙 Cripto</option>
+                                    </select>
+                                </div>
+
+                                {ledgerError && (
+                                    <div className="mb-4 p-3 bg-red-50 text-red-700 rounded-lg border border-red-200 text-xs">
+                                        {ledgerError}
+                                    </div>
+                                )}
+
+                                <div className="border border-gray-200 rounded-xl overflow-hidden">
+                                    <div className="overflow-x-auto">
+                                        <table className="w-full text-xs sm:text-sm text-left border-collapse">
+                                            <thead className="bg-slate-100 text-slate-700 uppercase text-xs">
+                                                <tr>
+                                                    <th className="p-3">Fecha</th>
+                                                    <th className="p-3">Evento</th>
+                                                    <th className="p-3">Cuenta</th>
+                                                    <th className="p-3 text-right">Movimiento</th>
+                                                    <th className="p-3 text-right">Saldo Ant. → Nuevo</th>
+                                                    <th className="p-3">Descripción</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody className="divide-y divide-gray-100">
+                                                {ledgerLoading ? (
+                                                    <tr>
+                                                        <td colSpan="6" className="p-6 text-center text-gray-400">
+                                                            Cargando movimientos del Libro Mayor...
+                                                        </td>
+                                                    </tr>
+                                                ) : ledgerEntries.length === 0 ? (
+                                                    <tr>
+                                                        <td colSpan="6" className="p-6 text-center text-gray-400">
+                                                            No se encontraron asientos en el Libro Mayor para este filtro.
+                                                        </td>
+                                                    </tr>
+                                                ) : (
+                                                    ledgerEntries.map((entry) => {
+                                                        const signedVal = Number(entry.signed_amount || 0);
+                                                        const isPositive = signedVal >= 0;
+                                                        return (
+                                                            <tr key={entry.id} className="hover:bg-slate-50">
+                                                                <td className="p-3 whitespace-nowrap text-xs text-slate-500">
+                                                                    {entry.created_at ? new Date(entry.created_at).toLocaleString('es-CO') : '—'}
+                                                                </td>
+                                                                <td className="p-3 font-mono text-xs text-slate-700">
+                                                                    {entry.event_type}
+                                                                </td>
+                                                                <td className="p-3">
+                                                                    <span
+                                                                        className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 text-xs font-medium"
+                                                                        title={entry.account_code}
+                                                                    >
+                                                                        {LEDGER_ACCOUNT_LABELS[entry.account_code] || entry.account_code}
+                                                                    </span>
+                                                                </td>
+                                                                <td className={`p-3 text-right font-bold whitespace-nowrap ${isPositive ? 'text-green-600' : 'text-red-600'}`}>
+                                                                    {isPositive ? '+' : ''}{signedVal.toFixed(2)} {entry.currency || 'USD'}
+                                                                </td>
+                                                                <td className="p-3 text-right font-mono text-xs text-slate-600 whitespace-nowrap">
+                                                                    {entry.balance_before !== null && entry.balance_after !== null
+                                                                        ? `$${Number(entry.balance_before).toFixed(2)} → $${Number(entry.balance_after).toFixed(2)}`
+                                                                        : '—'}
+                                                                </td>
+                                                                <td className="p-3 text-xs text-slate-600 max-w-xs truncate" title={entry.description || ''}>
+                                                                    {entry.description || '—'}
+                                                                </td>
+                                                            </tr>
+                                                        );
+                                                    })
+                                                )}
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                    <PaginationBar
+                                        total={ledgerTotal}
+                                        limit={ledgerLimit}
+                                        offset={ledgerOffset}
+                                        loading={ledgerLoading}
+                                        pageSizeOptions={[10, 20, 50, 100]}
+                                        itemLabel="asientos"
+                                        onPageChange={(nextOffset) => {
+                                            setLedgerOffset(nextOffset);
+                                            fetchLedger(nextOffset, ledgerLimit, ledgerAccount);
+                                        }}
+                                        onLimitChange={(nextLimit) => {
+                                            setLedgerLimit(nextLimit);
+                                            setLedgerOffset(0);
+                                            fetchLedger(0, nextLimit, ledgerAccount);
+                                        }}
+                                    />
+                                </div>
+                            </div>
+                        )}
                         {activeTab === 'retenciones' && (
                             <div className="animate-fade-in">
                                 <div className="mb-6 p-4 bg-orange-50 border border-orange-200 rounded-xl">
@@ -812,6 +1133,73 @@ const WalletView = () => {
                                         </div>
                                     </div>
                                 )}
+
+                                {/* Historial Detallado Paginado de Retenciones */}
+                                <div className="mt-8 border border-gray-200 rounded-xl overflow-hidden bg-white">
+                                    <div className="p-4 bg-gray-50 border-b border-gray-200 flex items-center justify-between">
+                                        <h4 className="font-bold text-gray-800 text-sm">📋 Historial Detallado de Retenciones</h4>
+                                        <span className="text-xs text-gray-500">{withholdingTotal} registros</span>
+                                    </div>
+                                    <div className="overflow-x-auto">
+                                        <table className="w-full text-xs sm:text-sm border-collapse">
+                                            <thead>
+                                                <tr className="bg-gray-100 text-gray-600">
+                                                    <th className="text-left p-2.5">Fecha</th>
+                                                    <th className="text-left p-2.5">Año</th>
+                                                    <th className="text-left p-2.5">Tipo</th>
+                                                    <th className="text-right p-2.5">Bruto USD</th>
+                                                    <th className="text-right p-2.5">ReteFuente</th>
+                                                    <th className="text-right p-2.5">ReteICA</th>
+                                                    <th className="text-right p-2.5">Neto USD</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody className="divide-y divide-gray-100">
+                                                {withholdingLoading ? (
+                                                    <tr>
+                                                        <td colSpan="7" className="p-6 text-center text-gray-400">
+                                                            Cargando historial de retenciones...
+                                                        </td>
+                                                    </tr>
+                                                ) : withholdingRows.length === 0 ? (
+                                                    <tr>
+                                                        <td colSpan="7" className="p-6 text-center text-gray-400">
+                                                            No hay retenciones registradas aún.
+                                                        </td>
+                                                    </tr>
+                                                ) : (
+                                                    withholdingRows.map((tx) => (
+                                                        <tr key={tx.id} className="hover:bg-gray-50">
+                                                            <td className="p-2.5 text-gray-600">{tx.date ? new Date(tx.date).toLocaleDateString('es-CO') : '—'}</td>
+                                                            <td className="p-2.5 text-gray-600">{tx.fiscal_year}</td>
+                                                            <td className="p-2.5 capitalize">{tx.release_type === 'matrix' ? 'Matrices' : tx.release_type === 'millionaire' ? 'Millonario' : 'General'}</td>
+                                                            <td className="p-2.5 text-right">${Number(tx.gross_amount || 0).toFixed(2)}</td>
+                                                            <td className="p-2.5 text-right text-red-600">${Number(tx.retefuente_amount || 0).toFixed(2)} ({tx.retefuente_pct}%)</td>
+                                                            <td className="p-2.5 text-right text-orange-600">${Number(tx.reteica_amount || 0).toFixed(2)} ({tx.reteica_pct}%)</td>
+                                                            <td className="p-2.5 text-right text-green-700 font-bold">${Number(tx.net_amount || 0).toFixed(2)}</td>
+                                                        </tr>
+                                                    ))
+                                                )}
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                    <PaginationBar
+                                        total={withholdingTotal}
+                                        limit={withholdingLimit}
+                                        offset={withholdingOffset}
+                                        loading={withholdingLoading}
+                                        pageSizeOptions={[10, 20, 50, 100]}
+                                        itemLabel="retenciones"
+                                        onPageChange={(nextOffset) => {
+                                            setWithholdingOffset(nextOffset);
+                                            fetchWithholdingHistory(nextOffset, withholdingLimit);
+                                        }}
+                                        onLimitChange={(nextLimit) => {
+                                            setWithholdingLimit(nextLimit);
+                                            setWithholdingOffset(0);
+                                            fetchWithholdingHistory(0, nextLimit);
+                                        }}
+                                    />
+                                </div>
                             </div>
                         )}
                     </div>

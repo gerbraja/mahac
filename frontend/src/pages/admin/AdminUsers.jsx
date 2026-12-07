@@ -1,21 +1,38 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { api } from '../../api/api';
 import { useAdmin } from '../../context/AdminContext';
+import PaginationBar from '../../components/common/PaginationBar';
 
 export default function AdminUsers() {
     const { globalCountry, isSuperAdmin, countries } = useAdmin();
     const [users, setUsers] = useState([]);
     const [countryStats, setCountryStats] = useState([]);
     const [search, setSearch] = useState('');
+    const [appliedSearch, setAppliedSearch] = useState('');
+    const [statusFilter, setStatusFilter] = useState('all');
+    const [offset, setOffset] = useState(0);
+    const [pageSize, setPageSize] = useState(25);
+    const [total, setTotal] = useState(0);
     const [loading, setLoading] = useState(false);
     const [editingUser, setEditingUser] = useState(null);
     const [formData, setFormData] = useState({});
     const [message, setMessage] = useState('');
+    const prevCountryRef = useRef(globalCountry);
 
     useEffect(() => {
-        fetchUsers();
         fetchCountryStats();
     }, [globalCountry]);
+
+    useEffect(() => {
+        if (prevCountryRef.current !== globalCountry) {
+            prevCountryRef.current = globalCountry;
+            if (offset !== 0) {
+                setOffset(0);
+                return;
+            }
+        }
+        fetchUsers(offset, appliedSearch, statusFilter, pageSize);
+    }, [globalCountry, offset, appliedSearch, statusFilter, pageSize]);
 
     const fetchCountryStats = async () => {
         try {
@@ -26,15 +43,31 @@ export default function AdminUsers() {
         }
     };
 
-    const fetchUsers = async (searchQuery = '') => {
+    const fetchUsers = async (
+        targetOffset = offset,
+        targetSearch = appliedSearch,
+        targetStatus = statusFilter,
+        targetLimit = pageSize
+    ) => {
         setLoading(true);
         try {
             const queryParams = new URLSearchParams();
-            if (searchQuery) queryParams.append('search', searchQuery);
+            queryParams.append('paginated', 'true');
+            queryParams.append('limit', String(targetLimit));
+            queryParams.append('offset', String(targetOffset));
+            if (targetSearch && targetSearch.trim()) queryParams.append('search', targetSearch.trim());
+            if (targetStatus && targetStatus !== 'all') queryParams.append('status', targetStatus);
             if (globalCountry && globalCountry !== 'Todos') queryParams.append('country', globalCountry);
 
             const response = await api.get(`/api/admin/users?${queryParams.toString()}`);
-            setUsers(response.data);
+            const data = response.data;
+            if (Array.isArray(data)) {
+                setUsers(data);
+                setTotal(data.length);
+            } else {
+                setUsers(data.items || []);
+                setTotal(Number(data.total || 0));
+            }
             setMessage(''); // Clear any previous error messages
         } catch (error) {
             console.error('Error fetching users:', error);
@@ -56,7 +89,12 @@ export default function AdminUsers() {
 
     const handleSearch = (e) => {
         e.preventDefault();
-        fetchUsers(search);
+        if (offset !== 0) setOffset(0);
+        if (appliedSearch !== search) {
+            setAppliedSearch(search);
+        } else if (offset === 0) {
+            fetchUsers(0, search, statusFilter, pageSize);
+        }
     };
 
     const handleEdit = (user) => {
@@ -86,7 +124,7 @@ export default function AdminUsers() {
             await api.put(`/api/admin/users/${editingUser.id}`, formData);
             setMessage('Usuario actualizado exitosamente');
             setEditingUser(null);
-            fetchUsers(search);
+            fetchUsers(offset, appliedSearch, statusFilter, pageSize);
             setTimeout(() => setMessage(''), 3000);
         } catch (error) {
             setMessage(error.response?.data?.detail || 'Error al actualizar usuario');
@@ -109,7 +147,7 @@ Email: ${user.email}
         try {
             await api.delete(`/api/admin/users/${user.id}`);
             setMessage('Usuario eliminado exitosamente');
-            fetchUsers(search);
+            fetchUsers(offset, appliedSearch, statusFilter, pageSize);
             setTimeout(() => setMessage(''), 3000);
         } catch (error) {
             const errorMsg = error.response?.data?.detail || 'Error al eliminar usuario';
@@ -224,21 +262,40 @@ Email: ${user.email}
                     </div>
                 </div>
 
-                {/* Search */}
-                <form onSubmit={handleSearch} style={{ display: 'flex', gap: '1rem', marginBottom: '1rem' }}>
+                {/* Search & Status Filter */}
+                <form onSubmit={handleSearch} style={{ display: 'flex', flexWrap: 'wrap', gap: '0.75rem', marginBottom: '1rem' }}>
                     <input
                         type="text"
                         value={search}
                         onChange={(e) => setSearch(e.target.value)}
-                        placeholder="Buscar por nombre, email o usuario..."
+                        placeholder="Buscar por nombre, email, usuario o documento..."
                         style={{
                             flex: 1,
+                            minWidth: '240px',
                             padding: '0.75rem',
                             border: '1px solid #d1d5db',
                             borderRadius: '0.5rem',
                             fontSize: '1rem'
                         }}
                     />
+                    <select
+                        value={statusFilter}
+                        onChange={(e) => {
+                            setOffset(0);
+                            setStatusFilter(e.target.value);
+                        }}
+                        style={{
+                            padding: '0.75rem 1rem',
+                            border: '1px solid #d1d5db',
+                            borderRadius: '0.5rem',
+                            fontSize: '0.95rem',
+                            background: 'white'
+                        }}
+                    >
+                        <option value="all">Todos los estados</option>
+                        <option value="active">Activos (active)</option>
+                        <option value="pre-affiliate">Pre-afiliados (pre-affiliate)</option>
+                    </select>
                     <button
                         type="submit"
                         style={{
@@ -257,7 +314,9 @@ Email: ${user.email}
                         type="button"
                         onClick={() => {
                             setSearch('');
-                            fetchUsers('');
+                            setAppliedSearch('');
+                            setStatusFilter('all');
+                            setOffset(0);
                         }}
                         style={{
                             padding: '0.75rem 1.5rem',
@@ -449,6 +508,21 @@ Email: ${user.email}
                         )}
                     </tbody>
                 </table>
+            </div>
+
+            <div style={{ marginTop: '0.75rem', borderRadius: '0.75rem', overflow: 'hidden', border: '1px solid #e5e7eb' }}>
+                <PaginationBar
+                    total={total}
+                    limit={pageSize}
+                    offset={offset}
+                    loading={loading}
+                    itemLabel="usuarios"
+                    onPageChange={(nextOffset) => setOffset(nextOffset)}
+                    onLimitChange={(nextLimit) => {
+                        setPageSize(nextLimit);
+                        setOffset(0);
+                    }}
+                />
             </div>
 
             {/* Edit Modal */}

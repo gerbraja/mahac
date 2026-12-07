@@ -1,7 +1,8 @@
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from backend.database.connection import get_db
@@ -13,6 +14,7 @@ from backend.services.wallet_ledger_service import (
 )
 from backend.utils.auth import get_current_user, require_superadmin
 from backend.utils.money import to_decimal
+from backend.utils.pagination import apply_pagination_headers
 
 router = APIRouter(prefix="/api/ledger", tags=["Immutable Ledger"])
 
@@ -51,6 +53,7 @@ def _serialize_entry(entry: WalletLedgerEntry) -> dict:
 
 @router.get("/my-entries")
 def get_my_ledger_entries(
+    response: Response,
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     account_code: Optional[str] = None,
@@ -66,17 +69,25 @@ def get_my_ledger_entries(
     if event_type:
         query = query.filter(WalletLedgerEntry.event_type == event_type.strip())
 
-    total = query.count()
+    total = query.with_entities(func.count(WalletLedgerEntry.id)).scalar() or 0
     entries = (
         query.order_by(WalletLedgerEntry.id.desc())
         .offset(offset)
         .limit(limit)
         .all()
     )
+    apply_pagination_headers(
+        response,
+        total=total,
+        limit=limit,
+        offset=offset,
+        count_returned=len(entries),
+    )
     return {
         "total": total,
         "limit": limit,
         "offset": offset,
+        "has_more": (offset + len(entries)) < total,
         "entries": [_serialize_entry(e) for e in entries],
     }
 

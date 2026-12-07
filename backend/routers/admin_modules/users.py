@@ -1,11 +1,16 @@
 from typing import Optional
 from datetime import datetime, timedelta
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from pydantic import BaseModel
 from backend.database.connection import get_db
 from backend.utils.auth import verify_country_admin_scope
+from backend.utils.pagination import (
+    apply_pagination_headers,
+    build_paginated_payload,
+    resolve_pagination,
+)
 from backend.database.models.user import User
 from backend.database.models.order import Order
 from backend.database.models.order_item import OrderItem
@@ -344,39 +349,67 @@ class UserUpdateData(BaseModel):
 
 @router.get("/users")
 def get_users(
-    search: Optional[str] = None, 
+    response: Response,
+    search: Optional[str] = None,
     country: Optional[str] = None,
     role: Optional[str] = None,
+    status: Optional[str] = None,
+    limit: Optional[int] = Query(default=None, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    paginated: bool = Query(default=False),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_admin_user)
 ):
     """
-    List all users with optional search by name, email, or username.
+    List users with server-side search, filtering, and pagination.
     """
+    eff_limit, eff_offset = resolve_pagination(limit, offset, paginated)
     query = db.query(User)
-    
+
     if getattr(current_user, 'admin_role', '') == 'country_admin':
         admin_countries = [c.strip() for c in (current_user.admin_country or "").split(',') if c.strip()]
+        if not admin_countries:
+            apply_pagination_headers(
+                response,
+                total=0,
+                limit=eff_limit,
+                offset=eff_offset,
+                count_returned=0,
+            )
+            if paginated:
+                return build_paginated_payload([], total=0, limit=eff_limit, offset=eff_offset)
+            return []
         if not country or country not in admin_countries:
-            country = admin_countries[0] if admin_countries else None
-        
+            country = admin_countries[0]
+
     if role:
         query = query.filter(User.admin_role == role)
-        
-    if search:
-        search_pattern = f"%{search}%"
+
+    if status and status != 'all':
+        query = query.filter(User.status == status)
+
+    if search and search.strip():
+        search_pattern = f"%{search.strip()}%"
         query = query.filter(
             (User.name.ilike(search_pattern)) |
             (User.email.ilike(search_pattern)) |
-            (User.username.ilike(search_pattern))
+            (User.username.ilike(search_pattern)) |
+            (User.document_id.ilike(search_pattern))
         )
-        
+
     if country and country != 'Todos':
         query = query.filter(User.country.ilike(f"%{country}%"))
-    
-    users = query.order_by(User.created_at.desc()).all()
-    
-    return [{
+
+    total = query.with_entities(func.count(User.id)).scalar() or 0
+    data_query = query.order_by(User.created_at.desc(), User.id.desc())
+    if eff_offset > 0:
+        data_query = data_query.offset(eff_offset)
+    if eff_limit is not None:
+        data_query = data_query.limit(eff_limit)
+
+    users = data_query.all()
+
+    items = [{
         "id": u.id,
         "name": u.name,
         "email": u.email,
@@ -398,6 +431,22 @@ def get_users(
         "merchant_tax_pct": getattr(u, 'merchant_tax_pct', 0.0),
         "merchant_withholding_pct": getattr(u, 'merchant_withholding_pct', 0.0)
     } for u in users]
+
+    apply_pagination_headers(
+        response,
+        total=total,
+        limit=eff_limit,
+        offset=eff_offset,
+        count_returned=len(items),
+    )
+    if paginated:
+        return build_paginated_payload(
+            items,
+            total=total,
+            limit=eff_limit,
+            offset=eff_offset,
+        )
+    return items
 
 
 @router.put("/users/{user_id}")

@@ -1,6 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { api } from '../../api/api';
 import { useAdmin } from '../../context/AdminContext';
+import PaginationBar from '../../components/common/PaginationBar';
 import { State } from '../../utils/geoData';
 import { COLOMBIA_DIVIPOLA_COMPLETO } from '../../data/colombiaDivipolaCompleto';
 import { COLOMBIA_RETEICA_TARIFAS, getReteicaForCity } from '../../data/colombiaReteicaTarifas';
@@ -38,6 +39,14 @@ const AdminKYC = () => {
     const [records, setRecords] = useState([]);
     const [loading, setLoading] = useState(true);
     const [selectedRecord, setSelectedRecord] = useState(null);
+    const [statusFilter, setStatusFilter] = useState('all');
+    const [searchInput, setSearchInput] = useState('');
+    const [appliedSearch, setAppliedSearch] = useState('');
+    const [offset, setOffset] = useState(0);
+    const [pageSize, setPageSize] = useState(25);
+    const [total, setTotal] = useState(0);
+    const [statusCounts, setStatusCounts] = useState({ all: 0, pending: 0, approved: 0, rejected: 0 });
+    const prevCountryRef = useRef(globalCountry);
     
     // Rejection state
     const [rejecting, setRejecting] = useState(false);
@@ -64,8 +73,15 @@ const AdminKYC = () => {
     });
 
     useEffect(() => {
-        fetchRecords();
-    }, [globalCountry]);
+        if (prevCountryRef.current !== globalCountry) {
+            prevCountryRef.current = globalCountry;
+            if (offset !== 0) {
+                setOffset(0);
+                return;
+            }
+        }
+        fetchRecords(offset, statusFilter, appliedSearch, pageSize);
+    }, [globalCountry, statusFilter, appliedSearch, offset, pageSize]);
 
     // Populate form and calculate defaults when selecting a record
     useEffect(() => {
@@ -170,18 +186,48 @@ const AdminKYC = () => {
         }
     }, [selectedRecord]);
 
-    const fetchRecords = async () => {
+    const fetchRecords = async (
+        targetOffset = offset,
+        targetStatus = statusFilter,
+        targetSearch = appliedSearch,
+        targetLimit = pageSize
+    ) => {
         setLoading(true);
         try {
             const queryParams = new URLSearchParams();
+            queryParams.append('paginated', 'true');
+            queryParams.append('limit', String(targetLimit));
+            queryParams.append('offset', String(targetOffset));
             if (globalCountry && globalCountry !== 'Todos') queryParams.append('country', globalCountry);
+            if (targetStatus && targetStatus !== 'all') queryParams.append('status', targetStatus);
+            if (targetSearch && targetSearch.trim()) queryParams.append('search', targetSearch.trim());
 
             const res = await api.get(`/api/kyc/admin/records?${queryParams.toString()}`);
-            setRecords(res.data);
+            const data = res.data;
+            if (Array.isArray(data)) {
+                setRecords(data);
+                setTotal(data.length);
+            } else {
+                setRecords(data.items || []);
+                setTotal(Number(data.total || 0));
+                if (data.status_counts) {
+                    setStatusCounts(data.status_counts);
+                }
+            }
         } catch (error) {
             console.error("Error fetching KYC records", error);
         } finally {
             setLoading(false);
+        }
+    };
+
+    const handleSearchSubmit = (e) => {
+        e.preventDefault();
+        if (offset !== 0) setOffset(0);
+        if (appliedSearch !== searchInput) {
+            setAppliedSearch(searchInput);
+        } else if (offset === 0) {
+            fetchRecords(0, statusFilter, searchInput, pageSize);
         }
     };
 
@@ -282,11 +328,70 @@ const AdminKYC = () => {
 
     return (
         <div className="p-6 bg-slate-50 min-h-screen text-slate-700">
-            <div className="flex justify-between items-center mb-6">
+            <div className="flex justify-between items-center mb-4">
                 <h1 className="text-2xl font-bold text-slate-800">Validaciones KYC & Cumplimiento</h1>
-                <button onClick={fetchRecords} className="px-4 py-2 bg-slate-200 hover:bg-slate-300 text-slate-800 text-sm font-semibold rounded-lg transition">
+                <button
+                    onClick={() => fetchRecords(offset, statusFilter, appliedSearch, pageSize)}
+                    className="px-4 py-2 bg-slate-200 hover:bg-slate-300 text-slate-800 text-sm font-semibold rounded-lg transition"
+                >
                     🔄 Recargar Tabla
                 </button>
+            </div>
+
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 mb-4">
+                <div className="flex flex-wrap gap-2">
+                    {[
+                        { key: 'all', label: 'Todos', count: statusCounts.all ?? total },
+                        { key: 'pending', label: 'Pendientes', count: statusCounts.pending ?? 0 },
+                        { key: 'approved', label: 'Aprobados', count: statusCounts.approved ?? 0 },
+                        { key: 'rejected', label: 'Rechazados', count: statusCounts.rejected ?? 0 },
+                    ].map((tab) => (
+                        <button
+                            key={tab.key}
+                            type="button"
+                            onClick={() => {
+                                setOffset(0);
+                                setStatusFilter(tab.key);
+                            }}
+                            className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition ${
+                                statusFilter === tab.key
+                                    ? 'bg-blue-600 text-white shadow-sm'
+                                    : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100'
+                            }`}
+                        >
+                            {tab.label} ({tab.count})
+                        </button>
+                    ))}
+                </div>
+
+                <form onSubmit={handleSearchSubmit} className="flex items-center gap-2">
+                    <input
+                        type="text"
+                        value={searchInput}
+                        onChange={(e) => setSearchInput(e.target.value)}
+                        placeholder="Nombre, email, cédula o NIT..."
+                        className="px-3 py-1.5 border border-slate-300 rounded-lg text-sm bg-white w-64 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                    <button
+                        type="submit"
+                        className="px-3.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold rounded-lg transition"
+                    >
+                        🔍 Buscar
+                    </button>
+                    {(searchInput || appliedSearch) && (
+                        <button
+                            type="button"
+                            onClick={() => {
+                                setSearchInput('');
+                                setAppliedSearch('');
+                                setOffset(0);
+                            }}
+                            className="px-3 py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-700 text-xs font-semibold rounded-lg transition"
+                        >
+                            Limpiar
+                        </button>
+                    )}
+                </form>
             </div>
 
             <div className="bg-white rounded-xl shadow-md overflow-hidden border border-slate-100">
@@ -365,6 +470,18 @@ const AdminKYC = () => {
                         </tbody>
                     </table>
                 </div>
+                <PaginationBar
+                    total={total}
+                    limit={pageSize}
+                    offset={offset}
+                    loading={loading}
+                    itemLabel="registros KYC"
+                    onPageChange={(nextOffset) => setOffset(nextOffset)}
+                    onLimitChange={(nextLimit) => {
+                        setPageSize(nextLimit);
+                        setOffset(0);
+                    }}
+                />
             </div>
 
             {/* Verification Detail Modal */}

@@ -1,12 +1,17 @@
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
-from sqlalchemy.orm import Session, selectinload
-from sqlalchemy import text
+from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Query, Response
+from sqlalchemy.orm import Session, selectinload, joinedload
+from sqlalchemy import text, func, or_
 from typing import List, Optional
 from datetime import datetime, timedelta
 from backend.database.connection import get_db
 from backend.schemas.order import OrderCreate, OrderOut, OrderStatusUpdate
 from backend.services.order_service import create_order
 from backend.utils.auth import get_current_user, get_current_user_optional, require_superadmin, verify_country_admin_scope
+from backend.utils.pagination import (
+    apply_pagination_headers,
+    build_paginated_payload,
+    resolve_pagination,
+)
 from backend.database.models.order import Order
 from backend.database.models.order_item import OrderItem
 from backend.database.models.payment_transaction import PaymentTransaction
@@ -21,6 +26,57 @@ def ping_delete():
     return {"message": "pong-delete - CODE IS UPDATED"}
 
 consecutive_checkout_errors = 0
+
+
+def _serialize_order(o: Order) -> dict:
+    """Serialize Order ORM instance without Pydantic v1/v2 `from_orm` version differences."""
+    user_summary = None
+    if o.user is not None:
+        user_summary = {
+            "id": o.user.id,
+            "name": o.user.name,
+            "email": o.user.email,
+            "phone": o.user.phone,
+            "address": o.user.address,
+            "city": o.user.city,
+            "department": getattr(o.user, "department", None),
+            "province": o.user.province,
+            "document_id": o.user.document_id,
+        }
+
+    return {
+        "id": o.id,
+        "user_id": o.user_id,
+        "user": user_summary,
+        "guest_info": o.guest_info,
+        "total_usd": float(o.total_usd or 0),
+        "total_cop": float(o.total_cop or 0),
+        "total_pv": float(o.total_pv or 0),
+        "shipping_address": o.shipping_address,
+        "status": o.status,
+        "payment_method": o.payment_method,
+        "shipping_type": o.shipping_type,
+        "tracking_number": o.tracking_number,
+        "siigo_invoice_pdf_url": o.siigo_invoice_pdf_url,
+        "shipping_label_pdf_url": o.shipping_label_pdf_url,
+        "created_at": o.created_at,
+        "payment_confirmed_at": o.payment_confirmed_at,
+        "shipped_at": o.shipped_at,
+        "completed_at": o.completed_at,
+        "items": [
+            {
+                "id": item.id,
+                "product_id": item.product_id,
+                "product_name": item.product_name,
+                "quantity": item.quantity,
+                "subtotal_usd": float(item.subtotal_usd or 0),
+                "subtotal_cop": float(item.subtotal_cop or 0),
+                "subtotal_pv": float(item.subtotal_pv or 0),
+                "selected_options": item.selected_options,
+            }
+            for item in (o.items or [])
+        ],
+    }
 
 @router.post("/", response_model=OrderOut)
 def create_order_endpoint(payload: OrderCreate, db: Session = Depends(get_db), current_user=Depends(get_current_user_optional)):
@@ -79,34 +135,160 @@ def create_order_endpoint(payload: OrderCreate, db: Session = Depends(get_db), c
     return order
 
 
-@router.get("/my", response_model=List[OrderOut])
-def my_orders(db: Session = Depends(get_db), current_user=Depends(get_current_user)):
-    orders = (
-        db.query(Order)
-        .options(selectinload(Order.items))
-        .filter(Order.user_id == current_user.id)
-        .order_by(Order.created_at.desc())
-        .all()
+@router.get("/my")
+def my_orders(
+    response: Response,
+    status: Optional[str] = None,
+    limit: Optional[int] = Query(default=None, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    paginated: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    eff_limit, eff_offset = resolve_pagination(limit, offset, paginated)
+    base_query = db.query(Order).filter(Order.user_id == current_user.id)
+    if status and status != "all":
+        base_query = base_query.filter(Order.status == status)
+
+    total = base_query.with_entities(func.count(Order.id)).scalar() or 0
+    data_query = (
+        base_query.options(selectinload(Order.items), joinedload(Order.user))
+        .order_by(Order.created_at.desc(), Order.id.desc())
     )
-    return orders
+    if eff_offset > 0:
+        data_query = data_query.offset(eff_offset)
+    if eff_limit is not None:
+        data_query = data_query.limit(eff_limit)
+
+    orders = data_query.all()
+    items = [_serialize_order(o) for o in orders]
+    apply_pagination_headers(
+        response,
+        total=total,
+        limit=eff_limit,
+        offset=eff_offset,
+        count_returned=len(items),
+    )
+    if paginated:
+        return build_paginated_payload(
+            items,
+            total=total,
+            limit=eff_limit,
+            offset=eff_offset,
+        )
+    return items
 
 
-@router.get("/", response_model=List[OrderOut])
-def list_orders(country: Optional[str] = None, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
-    """Lista todas las órdenes (para el admin). Filtrado opcional por país."""
+@router.get("/")
+def list_orders(
+    response: Response,
+    country: Optional[str] = None,
+    status: Optional[str] = None,
+    search: Optional[str] = None,
+    limit: Optional[int] = Query(default=None, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    paginated: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    """Lista todas las órdenes (para el admin) con filtros, búsqueda y paginación en servidor."""
     if not getattr(current_user, "is_admin", False):
         raise HTTPException(status_code=403, detail="Solo administradores pueden listar todos los pedidos")
-    query = db.query(Order).options(selectinload(Order.items)).order_by(Order.created_at.desc())
-    
-    # Enforce Country Admin constraints
-    if current_user and getattr(current_user, 'admin_role', None) == 'country_admin' and getattr(current_user, 'admin_country', None):
-        country = current_user.admin_country
 
-    if country and country != 'Todos':
-        query = query.join(User, Order.user_id == User.id).filter(User.country == country)
-        
-    orders = query.all()
-    return orders
+    eff_limit, eff_offset = resolve_pagination(limit, offset, paginated)
+
+    # Enforce Country Admin constraints (supports comma-separated admin_country)
+    if current_user and getattr(current_user, "admin_role", None) == "country_admin":
+        admin_countries = [
+            c.strip() for c in (getattr(current_user, "admin_country", None) or "").split(",") if c.strip()
+        ]
+        if not admin_countries:
+            apply_pagination_headers(
+                response,
+                total=0,
+                limit=eff_limit,
+                offset=eff_offset,
+                count_returned=0,
+            )
+            if paginated:
+                return build_paginated_payload(
+                    [],
+                    total=0,
+                    limit=eff_limit,
+                    offset=eff_offset,
+                    extra={"status_counts": {"all": 0}},
+                )
+            return []
+        if not country or country not in admin_countries:
+            country = admin_countries[0]
+
+    base_query = db.query(Order)
+
+    if country and country != "Todos":
+        base_query = base_query.join(User, Order.user_id == User.id).filter(User.country == country)
+
+    if search and search.strip():
+        s = search.strip()
+        pattern = f"%{s}%"
+        id_candidate = s.lstrip("#")
+        search_filters = [
+            Order.tracking_number.ilike(pattern),
+            Order.guest_info.ilike(pattern),
+            Order.items.any(OrderItem.product_name.ilike(pattern)),
+            Order.user.has(
+                (User.name.ilike(pattern))
+                | (User.email.ilike(pattern))
+                | (User.username.ilike(pattern))
+                | (User.document_id.ilike(pattern))
+            ),
+        ]
+        if id_candidate.isdigit():
+            search_filters.append(Order.id == int(id_candidate))
+        base_query = base_query.filter(or_(*search_filters))
+
+    status_counts = None
+    if paginated:
+        sc_rows = (
+            base_query.with_entities(Order.status, func.count(Order.id))
+            .group_by(Order.status)
+            .all()
+        )
+        status_counts = {st or "reservado": int(cnt) for st, cnt in sc_rows}
+        status_counts["all"] = sum(status_counts.values())
+
+    filtered_query = base_query
+    if status and status != "all":
+        filtered_query = filtered_query.filter(Order.status == status)
+
+    total = filtered_query.with_entities(func.count(Order.id)).scalar() or 0
+    data_query = (
+        filtered_query.options(selectinload(Order.items), joinedload(Order.user))
+        .order_by(Order.created_at.desc(), Order.id.desc())
+    )
+    if eff_offset > 0:
+        data_query = data_query.offset(eff_offset)
+    if eff_limit is not None:
+        data_query = data_query.limit(eff_limit)
+
+    orders = data_query.all()
+    items = [_serialize_order(o) for o in orders]
+
+    apply_pagination_headers(
+        response,
+        total=total,
+        limit=eff_limit,
+        offset=eff_offset,
+        count_returned=len(items),
+    )
+    if paginated:
+        return build_paginated_payload(
+            items,
+            total=total,
+            limit=eff_limit,
+            offset=eff_offset,
+            extra={"status_counts": status_counts},
+        )
+    return items
 
 
 @router.get("/{order_id}", response_model=OrderOut)

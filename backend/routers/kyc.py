@@ -1,13 +1,19 @@
 
-from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form, Request, Response, Query
 from fastapi.responses import FileResponse
-from sqlalchemy.orm import Session
+from sqlalchemy import func
+from sqlalchemy.orm import Session, contains_eager
 from typing import Optional
 from pydantic import BaseModel
 from ..database.connection import get_db
 from ..database.models.user import User
 from ..database.models.compliance_record import ComplianceRecord
 from ..utils.auth import get_current_user, verify_country_admin_scope
+from ..utils.pagination import (
+    apply_pagination_headers,
+    build_paginated_payload,
+    resolve_pagination,
+)
 from ..utils.rate_limit import limiter
 from ..services.kyc_ai_service import validate_documents_with_gemini
 from ..services.storage_service import (
@@ -512,29 +518,96 @@ def get_kyc_status(current_user: User = Depends(get_current_user), db: Session =
 @router.get("/admin/records")
 def get_all_compliance_records(
     request: Request,
+    response: Response,
     country: Optional[str] = None,
+    status: Optional[str] = None,
+    search: Optional[str] = None,
+    limit: Optional[int] = Query(default=None, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    paginated: bool = Query(default=False),
     current_user: User = Depends(get_current_user), 
     db: Session = Depends(get_db)
 ):
     """
-    Admin Only: List all compliance records with user details.
+    Admin Only: List compliance records with server-side filtering, search, and pagination.
     """
     if not current_user.is_admin:
         raise HTTPException(status_code=403, detail="Not authorized")
-        
-    query = db.query(ComplianceRecord).join(User)
+
+    eff_limit, eff_offset = resolve_pagination(limit, offset, paginated)
 
     if getattr(current_user, "admin_role", "") == "country_admin":
         admin_countries = [c.strip() for c in (current_user.admin_country or "").split(",") if c.strip()]
         if not admin_countries:
+            apply_pagination_headers(
+                response,
+                total=0,
+                limit=eff_limit,
+                offset=eff_offset,
+                count_returned=0,
+            )
+            if paginated:
+                return build_paginated_payload(
+                    [],
+                    total=0,
+                    limit=eff_limit,
+                    offset=eff_offset,
+                    extra={"status_counts": {"all": 0, "pending": 0, "approved": 0, "rejected": 0}},
+                )
             return []
         if not country or country not in admin_countries:
             country = admin_countries[0]
-    
+
+    base_query = db.query(ComplianceRecord).join(User, ComplianceRecord.user_id == User.id)
+
     if country and country != "Todos":
-        query = query.filter(User.country == country)
-        
-    records = query.all()
+        base_query = base_query.filter(User.country == country)
+
+    if search and search.strip():
+        pattern = f"%{search.strip()}%"
+        base_query = base_query.filter(
+            (User.name.ilike(pattern))
+            | (User.email.ilike(pattern))
+            | (User.document_id.ilike(pattern))
+            | (ComplianceRecord.rut_nit.ilike(pattern))
+            | (ComplianceRecord.input_full_name_cedula.ilike(pattern))
+            | (ComplianceRecord.input_document_id_rut.ilike(pattern))
+        )
+
+    status_counts = None
+    if paginated:
+        status_expr = func.coalesce(ComplianceRecord.status, "pending")
+        sc_rows = (
+            base_query.with_entities(status_expr, func.count(ComplianceRecord.id))
+            .group_by(status_expr)
+            .all()
+        )
+        status_counts = {"pending": 0, "approved": 0, "rejected": 0}
+        for st, cnt in sc_rows:
+            key = st or "pending"
+            status_counts[key] = status_counts.get(key, 0) + int(cnt)
+        status_counts["all"] = sum(status_counts.values())
+
+    filtered_query = base_query
+    if status and status != "all":
+        if status == "pending":
+            filtered_query = filtered_query.filter(
+                (ComplianceRecord.status == "pending") | (ComplianceRecord.status.is_(None))
+            )
+        else:
+            filtered_query = filtered_query.filter(ComplianceRecord.status == status)
+
+    total = filtered_query.with_entities(func.count(ComplianceRecord.id)).scalar() or 0
+    data_query = (
+        filtered_query.options(contains_eager(ComplianceRecord.user))
+        .order_by(ComplianceRecord.created_at.desc(), ComplianceRecord.id.desc())
+    )
+    if eff_offset > 0:
+        data_query = data_query.offset(eff_offset)
+    if eff_limit is not None:
+        data_query = data_query.limit(eff_limit)
+
+    records = data_query.all()
     
     base_url = str(request.base_url).rstrip("/")
     if base_url.startswith("http://") and "localhost" not in base_url and "127.0.0.1" not in base_url:
@@ -597,7 +670,22 @@ def get_all_compliance_records(
                 "pep_details": r.pep_position if r.is_pep else "N/A"
             }
         })
-        
+
+    apply_pagination_headers(
+        response,
+        total=total,
+        limit=eff_limit,
+        offset=eff_offset,
+        count_returned=len(result),
+    )
+    if paginated:
+        return build_paginated_payload(
+            result,
+            total=total,
+            limit=eff_limit,
+            offset=eff_offset,
+            extra={"status_counts": status_counts},
+        )
     return result
 
 

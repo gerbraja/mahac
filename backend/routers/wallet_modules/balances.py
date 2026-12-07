@@ -1,11 +1,16 @@
-from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy.orm import Session
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import func
 from datetime import datetime, timedelta, date
 from pydantic import BaseModel
 from typing import Optional
 from backend.database.connection import get_db
 from backend.utils.auth import get_current_user
+from backend.utils.pagination import (
+    apply_pagination_headers,
+    build_paginated_payload,
+    resolve_pagination,
+)
 from backend.database.models.user import User
 from backend.database.models.frozen_balance import FrozenBalance
 from backend.database.models.qualified_rank import UserQualifiedRank
@@ -39,7 +44,12 @@ router = APIRouter()
 
 
 @router.get("/summary")
-def get_wallet_summary(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+def get_wallet_summary(
+    tx_limit: int = Query(default=50, ge=1, le=500),
+    tx_offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
     # 1. Frozen Balance Sum & Details (pure read-only endpoint)
     frozen_records = db.query(FrozenBalance).filter(
         FrozenBalance.user_id == user.id,
@@ -83,13 +93,13 @@ def get_wallet_summary(db: Session = Depends(get_db), user: User = Depends(get_c
         })
     
     # Sort by date desc
-    binary_data.sort(key=lambda x: x["date"], reverse=True)
+    binary_data.sort(key=lambda x: x["date"] or datetime.min, reverse=True)
 
     # 3. Binary Millionaire Commissions
     millionaire_commissions = db.query(BinaryCommission).filter(
         BinaryCommission.user_id == user.id,
         BinaryCommission.type == 'millionaire_level_bonus'
-    ).all()
+    ).order_by(BinaryCommission.created_at.desc(), BinaryCommission.id.desc()).all()
     millionaire_total = sum(c.commission_amount for c in millionaire_commissions)
     millionaire_data = [{
         "amount": c.commission_amount,
@@ -107,7 +117,7 @@ def get_wallet_summary(db: Session = Depends(get_db), user: User = Depends(get_c
             'physical_direct_sponsor',
             'physical_merchant_sponsor'
         ])
-    ).all()
+    ).order_by(UnilevelCommission.created_at.desc(), UnilevelCommission.id.desc()).all()
     unilevel_total = sum(c.commission_amount for c in unilevel_commissions)
     unilevel_data = [{
         "amount": c.commission_amount,
@@ -121,7 +131,7 @@ def get_wallet_summary(db: Session = Depends(get_db), user: User = Depends(get_c
     matching_commissions = db.query(UnilevelCommission).filter(
         UnilevelCommission.user_id == user.id,
         UnilevelCommission.type.in_(['matching', 'physical_matching', 'matching_monthly_closing'])
-    ).all()
+    ).order_by(UnilevelCommission.created_at.desc(), UnilevelCommission.id.desc()).all()
     matching_total = sum(c.commission_amount for c in matching_commissions)
     matching_data = [{
         "amount": c.commission_amount,
@@ -130,7 +140,9 @@ def get_wallet_summary(db: Session = Depends(get_db), user: User = Depends(get_c
     } for c in matching_commissions]
 
     # 6. Forced Matrix Rewards
-    matrix_commissions = db.query(MatrixCommission).filter(MatrixCommission.user_id == user.id).all()
+    matrix_commissions = db.query(MatrixCommission).filter(
+        MatrixCommission.user_id == user.id
+    ).order_by(MatrixCommission.created_at.desc(), MatrixCommission.id.desc()).all()
     matrix_total = sum(c.amount for c in matrix_commissions)
     matrix_data = [{
         "amount": c.amount,
@@ -140,7 +152,9 @@ def get_wallet_summary(db: Session = Depends(get_db), user: User = Depends(get_c
     } for c in matrix_commissions]
 
     # 7. Qualified Ranks Bonuses (Bonos por Matrices Cerradas)
-    qualified_ranks = db.query(UserQualifiedRank).filter(UserQualifiedRank.user_id == user.id).all()
+    qualified_ranks = db.query(UserQualifiedRank).options(
+        joinedload(UserQualifiedRank.rank)
+    ).filter(UserQualifiedRank.user_id == user.id).all()
     qualified_total = sum(qr.rank.reward_amount for qr in qualified_ranks if qr.rank and qr.rank.reward_amount)
     qualified_data = [{
         "rank": qr.rank.name,
@@ -149,7 +163,9 @@ def get_wallet_summary(db: Session = Depends(get_db), user: User = Depends(get_c
     } for qr in qualified_ranks if qr.rank]
 
     # 8. Honor Ranks Bonuses (Bonos por Rangos de Honor)
-    honor_ranks = db.query(UserHonor).filter(UserHonor.user_id == user.id).all()
+    honor_ranks = db.query(UserHonor).options(
+        joinedload(UserHonor.rank)
+    ).filter(UserHonor.user_id == user.id).all()
     honor_data = [{
         "rank": hr.rank.name,
         "reward": hr.rank.reward_description,
@@ -160,7 +176,9 @@ def get_wallet_summary(db: Session = Depends(get_db), user: User = Depends(get_c
     # Join Payout -> Distribution to get rank info
     pool_commissions = db.query(GlobalPoolPayout, GlobalPoolDistribution).join(
         GlobalPoolDistribution, GlobalPoolPayout.distribution_id == GlobalPoolDistribution.id
-    ).filter(GlobalPoolPayout.user_id == user.id).all()
+    ).filter(GlobalPoolPayout.user_id == user.id).order_by(
+        GlobalPoolPayout.created_at.desc(), GlobalPoolPayout.id.desc()
+    ).all()
     
     pool_total = sum(pc[0].amount for pc in pool_commissions)
     pool_data = [{
@@ -170,21 +188,39 @@ def get_wallet_summary(db: Session = Depends(get_db), user: User = Depends(get_c
         "date": pc[0].created_at
     } for pc in pool_commissions]
 
-    # 10. Sponsorship Commissions ($9.7 per direct referral)
+    # 10. Sponsorship Commissions ($9.7 per direct referral) - batch user lookup (no N+1)
     sponsorship_commissions = db.query(SponsorshipCommission).filter(
         SponsorshipCommission.sponsor_id == user.id
-    ).all()
+    ).order_by(SponsorshipCommission.created_at.desc(), SponsorshipCommission.id.desc()).all()
     sponsorship_total = sum(sc.commission_amount for sc in sponsorship_commissions if sc.status == 'paid')
-    sponsorship_data = []
-    for sc in sponsorship_commissions:
-        new_member = db.query(User).filter(User.id == sc.new_member_id).first()
-        sponsorship_data.append({
-            "amount": sc.commission_amount,
-            "new_member_name": new_member.name if new_member else "Unknown",
-            "package_amount": sc.package_amount,
-            "date": sc.created_at,
-            "status": sc.status
-        })
+    new_member_ids = {
+        sc.new_member_id for sc in sponsorship_commissions if sc.new_member_id
+    }
+    member_name_map = {}
+    if new_member_ids:
+        member_name_map = {
+            uid: name
+            for uid, name in db.query(User.id, User.name).filter(User.id.in_(new_member_ids)).all()
+        }
+    sponsorship_data = [{
+        "amount": sc.commission_amount,
+        "new_member_name": member_name_map.get(sc.new_member_id) or "Unknown",
+        "package_amount": sc.package_amount,
+        "date": sc.created_at,
+        "status": sc.status
+    } for sc in sponsorship_commissions]
+
+    def _slice_tx(items_list):
+        sliced = items_list[tx_offset : tx_offset + tx_limit]
+        return sliced, (tx_offset + len(sliced)) < len(items_list)
+
+    binary_page, binary_has_more = _slice_tx(binary_data)
+    millionaire_page, millionaire_has_more = _slice_tx(millionaire_data)
+    unilevel_page, unilevel_has_more = _slice_tx(unilevel_data)
+    matching_page, matching_has_more = _slice_tx(matching_data)
+    matrix_page, matrix_has_more = _slice_tx(matrix_data)
+    pool_page, pool_has_more = _slice_tx(pool_data)
+    sponsorship_page, sponsorship_has_more = _slice_tx(sponsorship_data)
 
     # 11. Calculate Total Earnings from all sources
     total_earnings = (
@@ -296,28 +332,33 @@ def get_wallet_summary(db: Session = Depends(get_db), user: User = Depends(get_c
         "earnings_by_source": {
             "binary_global": {
                 "total": float(binary_total),
-                "transactions": binary_data,
-                "count": len(binary_commissions) + len(binary_global_commissions)
+                "transactions": binary_page,
+                "count": len(binary_commissions) + len(binary_global_commissions),
+                "has_more": binary_has_more,
             },
             "binary_millionaire": {
                 "total": float(millionaire_total),
-                "transactions": millionaire_data,
-                "count": len(millionaire_commissions)
+                "transactions": millionaire_page,
+                "count": len(millionaire_commissions),
+                "has_more": millionaire_has_more,
             },
             "unilevel": {
                 "total": float(unilevel_total),
-                "transactions": unilevel_data,
-                "count": len(unilevel_commissions)
+                "transactions": unilevel_page,
+                "count": len(unilevel_commissions),
+                "has_more": unilevel_has_more,
             },
             "matching_bonus": {
                 "total": float(matching_total),
-                "transactions": matching_data,
-                "count": len(matching_commissions)
+                "transactions": matching_page,
+                "count": len(matching_commissions),
+                "has_more": matching_has_more,
             },
             "forced_matrix": {
                 "total": float(matrix_total),
-                "transactions": matrix_data,
-                "count": len(matrix_commissions)
+                "transactions": matrix_page,
+                "count": len(matrix_commissions),
+                "has_more": matrix_has_more,
             },
             "qualified_ranks": {
                 "total": float(qualified_total),
@@ -330,20 +371,26 @@ def get_wallet_summary(db: Session = Depends(get_db), user: User = Depends(get_c
             },
             "global_pool": {
                 "total": float(pool_total),
-                "transactions": pool_data,
-                "count": len(pool_commissions)
+                "transactions": pool_page,
+                "count": len(pool_commissions),
+                "has_more": pool_has_more,
             },
             "sponsorship": {
                 "total": float(sponsorship_total),
-                "transactions": sponsorship_data,
-                "count": len(sponsorship_commissions)
+                "transactions": sponsorship_page,
+                "count": len(sponsorship_commissions),
+                "has_more": sponsorship_has_more,
             }
+        },
+        "pagination": {
+            "tx_limit": tx_limit,
+            "tx_offset": tx_offset,
         },
         
         # Legacy fields for compatibility
         "qualified_ranks": qualified_data,
         "honor_ranks": honor_data,
-        "global_pool": pool_data
+        "global_pool": pool_page
     }
 
 
@@ -966,32 +1013,68 @@ def pay_order(
 
 @router.get("/withholding/history")
 def get_withholding_history(
+    response: Response,
+    year: Optional[int] = Query(default=None, ge=2020, le=2100),
+    limit: Optional[int] = Query(default=None, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    paginated: bool = Query(default=False),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    """Returns the full withholding deduction history for the current user."""
-    records = db.query(WithholdingRecord).filter(
-        WithholdingRecord.user_id == current_user.id
-    ).order_by(WithholdingRecord.created_at.desc()).all()
+    """Returns the withholding deduction history for the current user with optional pagination."""
+    eff_limit, eff_offset = resolve_pagination(limit, offset, paginated)
 
-    return [
+    base_query = db.query(WithholdingRecord).filter(
+        WithholdingRecord.user_id == current_user.id
+    )
+    if year is not None:
+        base_query = base_query.filter(WithholdingRecord.fiscal_year == year)
+
+    total = base_query.with_entities(func.count(WithholdingRecord.id)).scalar() or 0
+    data_query = base_query.order_by(
+        WithholdingRecord.created_at.desc(), WithholdingRecord.id.desc()
+    )
+    if eff_offset > 0:
+        data_query = data_query.offset(eff_offset)
+    if eff_limit is not None:
+        data_query = data_query.limit(eff_limit)
+
+    records = data_query.all()
+
+    items = [
         {
             "id": r.id,
             "fiscal_year": r.fiscal_year,
             "release_type": r.release_type,
-            "gross_amount": r.gross_amount,
-            "retefuente_pct": r.retefuente_pct,
-            "retefuente_amount": r.retefuente_amount,
-            "reteica_pct": r.reteica_pct,
-            "reteica_amount": r.reteica_amount,
-            "total_withheld": r.total_withheld,
-            "net_amount": r.net_amount,
+            "gross_amount": float(r.gross_amount or 0),
+            "retefuente_pct": float(r.retefuente_pct or 0),
+            "retefuente_amount": float(r.retefuente_amount or 0),
+            "reteica_pct": float(r.reteica_pct or 0),
+            "reteica_amount": float(r.reteica_amount or 0),
+            "total_withheld": float(r.total_withheld or 0),
+            "net_amount": float(r.net_amount or 0),
             "city": r.city,
             "country": r.country,
             "date": r.created_at,
         }
         for r in records
     ]
+
+    apply_pagination_headers(
+        response,
+        total=total,
+        limit=eff_limit,
+        offset=eff_offset,
+        count_returned=len(items),
+    )
+    if paginated:
+        return build_paginated_payload(
+            items,
+            total=total,
+            limit=eff_limit,
+            offset=eff_offset,
+        )
+    return items
 
 
 @router.get("/withholding/certificate/{year}")

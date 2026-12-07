@@ -1,13 +1,19 @@
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.security import OAuth2PasswordBearer
 from jose import jwt, JWTError
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from datetime import datetime, timedelta
 from decimal import Decimal
+from typing import Optional
 from pydantic import BaseModel
 from backend.database.connection import get_db
 from backend.utils.auth import get_current_user
+from backend.utils.pagination import (
+    apply_pagination_headers,
+    build_paginated_payload,
+    resolve_pagination,
+)
 from backend.database.models.user import User
 from backend.routers.wallet_modules.common import (
     P2P_DAILY_MAX_USD,
@@ -255,40 +261,78 @@ def process_wallet_transfer(
 
 
 @router.get("/transfers/history")
-def get_transfer_history(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+def get_transfer_history(
+    response: Response,
+    limit: Optional[int] = Query(default=None, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    paginated: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     from backend.database.models.wallet_transfer import WalletTransfer
-    
-    transfers = db.query(WalletTransfer, User.username).outerjoin(
-        User, (User.id == WalletTransfer.recipient_id) | (User.id == WalletTransfer.sender_id)
-    ).filter(
-        (WalletTransfer.sender_id == current_user.id) | (WalletTransfer.recipient_id == current_user.id)
-    ).order_by(WalletTransfer.created_at.desc()).limit(100).all()
-    
-    # We need to properly map the username of the counterparty
+
+    eff_limit, eff_offset = resolve_pagination(
+        limit, offset, paginated, legacy_default_limit=100
+    )
+
+    base_query = db.query(WalletTransfer).filter(
+        (WalletTransfer.sender_id == current_user.id)
+        | (WalletTransfer.recipient_id == current_user.id)
+    )
+    total = base_query.with_entities(func.count(WalletTransfer.id)).scalar() or 0
+
+    data_query = base_query.order_by(
+        WalletTransfer.created_at.desc(), WalletTransfer.id.desc()
+    )
+    if eff_offset > 0:
+        data_query = data_query.offset(eff_offset)
+    if eff_limit is not None:
+        data_query = data_query.limit(eff_limit)
+
+    all_txs = data_query.all()
+
+    counterparty_ids = {
+        tx.recipient_id if tx.sender_id == current_user.id else tx.sender_id
+        for tx in all_txs
+    }
+    counterparty_ids.discard(None)
+    username_map = {}
+    if counterparty_ids:
+        rows = (
+            db.query(User.id, User.username)
+            .filter(User.id.in_(counterparty_ids))
+            .all()
+        )
+        username_map = {uid: uname for uid, uname in rows}
+
     results = []
-    for tx, counterparty_username in transfers: # This query might not map perfectly, doing it safely:
-        pass
-        
-    # Safe query:
-    all_txs = db.query(WalletTransfer).filter(
-        (WalletTransfer.sender_id == current_user.id) | (WalletTransfer.recipient_id == current_user.id)
-    ).order_by(WalletTransfer.created_at.desc()).limit(100).all()
-    
     for tx in all_txs:
         is_sender = tx.sender_id == current_user.id
         counterparty_id = tx.recipient_id if is_sender else tx.sender_id
-        counterparty = db.query(User).filter(User.id == counterparty_id).first()
-        
         results.append({
             "id": tx.id,
             "type": "transfer_sent" if is_sender else "transfer_received",
             "transfer_type": tx.transfer_type,
-            "amount": tx.amount,
-            "date": tx.created_at.isoformat(),
-            "counterparty": counterparty.username if counterparty else "Unknown",
-            "status": tx.status
+            "amount": float(tx.amount or 0),
+            "date": tx.created_at.isoformat() if tx.created_at else None,
+            "counterparty": username_map.get(counterparty_id) or "Unknown",
+            "status": tx.status,
         })
-        
+
+    apply_pagination_headers(
+        response,
+        total=total,
+        limit=eff_limit,
+        offset=eff_offset,
+        count_returned=len(results),
+    )
+    if paginated:
+        return build_paginated_payload(
+            results,
+            total=total,
+            limit=eff_limit,
+            offset=eff_offset,
+        )
     return results
 
 
