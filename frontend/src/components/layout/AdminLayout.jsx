@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Outlet, useNavigate, useLocation } from 'react-router-dom';
 import { useAdmin } from '../../context/AdminContext';
+import { logoutSession } from '../../api/api';
 
 export default function AdminLayout() {
     const navigate = useNavigate();
@@ -180,8 +181,8 @@ export default function AdminLayout() {
                     boxSizing: 'border-box'
                 }}>
                     <button
-                        onClick={() => {
-                            localStorage.removeItem('token');
+                        onClick={async () => {
+                            await logoutSession(false);
                             navigate('/login');
                         }}
                         style={{

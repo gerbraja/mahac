@@ -305,11 +305,13 @@ def impersonate_user(
     from backend.utils.auth import SECRET_KEY, ALGORITHM
     from jose import jwt
     
-    # Generate token with target user's ID
+    # Generate short-lived impersonation access token bound to target token_version
     token = jwt.encode({
         "user_id": target_user.id,
         "is_admin": target_user.is_admin,
         "impersonated_by": current_user.id,
+        "tv": int(getattr(target_user, "token_version", 1) or 1),
+        "type": "access",
         "exp": datetime.utcnow() + timedelta(minutes=30),
     }, SECRET_KEY, algorithm=ALGORITHM)
     
@@ -649,7 +651,9 @@ def reset_user_password(
         password_to_hash = new_password[:72]
         hashed_password = pwd_context.hash(new_password)
         
+        from backend.services.session_service import revoke_all_user_sessions
         user.password = hashed_password
+        revoke_all_user_sessions(db, user)
         db.commit()
         
         return {"message": f"Password for user {user.username} has been reset successfully."}

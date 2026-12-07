@@ -1,13 +1,29 @@
 import React, { useState } from 'react';
-import { api } from '../../api/api';
+import { useNavigate } from 'react-router-dom';
+import { api, logoutSession } from '../../api/api';
 import { Eye, EyeOff, CheckCircle2, AlertCircle, ShieldCheck, Key, Lock, Check, X, Sparkles } from 'lucide-react';
 
 const COMMON_SYMBOLS = ['*', '#', '$', '%', '&', '/', '@', '!', '?', '.', '-', '_'];
 
 const SecurityView = () => {
     // Separate loading states
+    const navigate = useNavigate();
     const [loadingAccess, setLoadingAccess] = useState(false);
     const [loadingPin, setLoadingPin] = useState(false);
+    const [loggingOutAll, setLoggingOutAll] = useState(false);
+
+    const handleLogoutAllDevices = async () => {
+        if (!window.confirm('¿Deseas cerrar sesión en todos los dispositivos? Deberás volver a iniciar sesión en este y cualquier otro dispositivo abierto.')) {
+            return;
+        }
+        setLoggingOutAll(true);
+        try {
+            await logoutSession(true);
+            navigate('/login');
+        } finally {
+            setLoggingOutAll(false);
+        }
+    };
 
     // Form-specific messages
     const [accessMsg, setAccessMsg] = useState({ type: '', text: '' });
@@ -122,10 +138,14 @@ const SecurityView = () => {
         }
 
         try {
-            await api.put('/auth/change-password', {
+            const res = await api.put('/auth/change-password', {
                 current_password: accessPassword.current_password,
                 new_password: accessPassword.new_password
             });
+
+            if (res.data?.access_token) {
+                localStorage.setItem('access_token', res.data.access_token);
+            }
 
             setAccessMsg({ type: 'success', text: "✅ Contraseña de acceso actualizada exitosamente." });
             setAccessPassword({
@@ -594,6 +614,28 @@ const SecurityView = () => {
                         )}
                     </button>
                 </form>
+            </div>
+
+            {/* Active Sessions / Global Revocation */}
+            <div className="bg-white rounded-2xl shadow-lg p-6 md:p-8 border border-gray-100">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                    <div>
+                        <h2 className="text-lg md:text-xl font-bold text-gray-800 flex items-center gap-2">
+                            <ShieldCheck className="w-5 h-5 text-red-600" /> Sesiones Activas
+                        </h2>
+                        <p className="text-gray-600 text-xs md:text-sm mt-1">
+                            Si iniciaste sesión en un equipo compartido o sospechas acceso no autorizado, invalida inmediatamente todos tus tokens y sesiones activas.
+                        </p>
+                    </div>
+                    <button
+                        type="button"
+                        onClick={handleLogoutAllDevices}
+                        disabled={loggingOutAll}
+                        className="px-5 py-3 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-sm shadow-sm disabled:opacity-50 transition whitespace-nowrap cursor-pointer"
+                    >
+                        {loggingOutAll ? 'Cerrando sesiones...' : '🔒 Cerrar sesión en todos los dispositivos'}
+                    </button>
+                </div>
             </div>
 
             {/* Security Tips */}

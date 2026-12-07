@@ -17,6 +17,7 @@ from backend.database.models.monthly_closing_run import MonthlyClosingRun  # noq
 from backend.database.models.wallet import WalletHistory  # noqa: F401
 from backend.database.models.wallet_ledger import WalletLedgerEntry  # noqa: F401
 from backend.database.models.exchange_rate import ExchangeRateConfig  # noqa: F401
+from backend.database.models.refresh_token import RefreshToken  # noqa: F401
 
 
 SCHEMA_STATEMENTS = [
@@ -220,6 +221,24 @@ SCHEMA_STATEMENTS = [
             END IF;
         END LOOP;
     END $$""",
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 1",
+    """CREATE TABLE IF NOT EXISTS refresh_tokens (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        token_hash VARCHAR(64) NOT NULL UNIQUE,
+        family_id VARCHAR(64) NOT NULL,
+        expires_at TIMESTAMP NOT NULL,
+        revoked_at TIMESTAMP NULL,
+        replaced_by_hash VARCHAR(64) NULL,
+        user_agent VARCHAR(300) NULL,
+        ip_address VARCHAR(64) NULL,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )""",
+    "CREATE INDEX IF NOT EXISTS ix_refresh_tokens_user_id ON refresh_tokens(user_id)",
+    "CREATE INDEX IF NOT EXISTS ix_refresh_tokens_token_hash ON refresh_tokens(token_hash)",
+    "CREATE INDEX IF NOT EXISTS ix_refresh_tokens_family_id ON refresh_tokens(family_id)",
+    "CREATE INDEX IF NOT EXISTS ix_refresh_tokens_expires_at ON refresh_tokens(expires_at)",
+    "CREATE INDEX IF NOT EXISTS ix_refresh_tokens_revoked_at ON refresh_tokens(revoked_at)",
 ]
 
 

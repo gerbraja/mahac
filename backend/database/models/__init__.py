@@ -71,4 +71,8 @@ try:
     from . import wallet_ledger
 except Exception:
     pass
+try:
+    from . import refresh_token
+except Exception:
+    pass
 

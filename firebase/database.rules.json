@@ -1,0 +1,40 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "trips": {
+      "active": {
+        ".read": "auth != null && (auth.token.is_driver === true || auth.token.is_admin === true)",
+        "$trip_id": {
+          ".read": "auth != null && (auth.token.is_driver === true || auth.token.is_admin === true || data.child('passenger_id').val() === auth.token.user_id || data.child('passenger_id').val() === auth.uid || data.child('driver_id').val() === auth.token.user_id || data.child('driver_id').val() === auth.uid)",
+          ".write": false,
+          "driver_location": {
+            ".write": "auth != null && auth.token.is_driver === true && (data.parent().child('driver_id').val() === auth.token.user_id || data.parent().child('driver_id').val() === auth.uid)"
+          },
+          "sos_alert": {
+            ".write": "auth != null && (data.parent().child('passenger_id').val() === auth.token.user_id || data.parent().child('passenger_id').val() === auth.uid || data.parent().child('driver_id').val() === auth.token.user_id || data.parent().child('driver_id').val() === auth.uid)"
+          },
+          "offers": {
+            "$driver_id": {
+              ".write": false
+            }
+          }
+        }
+      }
+    },
+    "drivers": {
+      "locations": {
+        "$driver_id": {
+          ".read": "auth != null && (auth.uid === $driver_id || auth.token.is_admin === true)",
+          ".write": "auth != null && auth.token.is_driver === true && auth.uid === $driver_id"
+        }
+      },
+      "recent_settlements": {
+        "$driver_id": {
+          ".read": "auth != null && (auth.uid === $driver_id || auth.token.is_admin === true)",
+          ".write": false
+        }
+      }
+    }
+  }
+}

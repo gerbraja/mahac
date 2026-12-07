@@ -33,6 +33,7 @@ class User(Base):
     transaction_pin = Column(String(255), nullable=True)  # Hashed transaction PIN
     pin_failed_attempts = Column(Integer, default=0, nullable=True)  # Failed PIN attempts
     pin_locked_until = Column(DateTime, nullable=True)  # Lockout expiration if 3 failed attempts
+    token_version = Column(Integer, default=1, nullable=False)
     
     # Password Reset
     reset_token = Column(String(128), nullable=True, index=True)  # Token for password recovery

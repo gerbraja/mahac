@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Link, useLocation } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import TeiLogo from '../TeiLogo';
+import { logoutSession } from '../../api/api';
 
 const DesktopNavbar = ({
     navData, // { personalItems, networkItems, moreItems }
@@ -23,6 +24,12 @@ const DesktopNavbar = ({
     const [openDropdown, setOpenDropdown] = useState(null); // 'tienda', 'personal', 'network', 'more', or null
     const dropdownRef = useRef(null);
     const location = useLocation();
+    const navigate = useNavigate();
+
+    const handleLogout = async () => {
+        await logoutSession(false);
+        navigate('/login');
+    };
 
     // Close on click outside
     useEffect(() => {
@@ -144,6 +151,17 @@ const DesktopNavbar = ({
                     <NavTrigger label="Gestión" id="more" isOpen={openDropdown === 'more'} />
                     {openDropdown === 'more' && renderDropdownMenu(navData.moreItems)}
                 </div>
+
+                {/* 5. Logout */}
+                <button
+                    type="button"
+                    onClick={handleLogout}
+                    title="Cerrar Sesión"
+                    className="ml-2 flex items-center gap-1 px-3 py-2 rounded-lg text-xs font-bold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 transition"
+                >
+                    <span>🚪</span>
+                    <span>Salir</span>
+                </button>
             </nav>
         </header>
     );

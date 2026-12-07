@@ -30,13 +30,34 @@ def _decode_token(token: str) -> Optional[dict]:
         return None
 
 
-def get_current_user(authorization: Optional[str] = Header(None), db: Session = Depends(get_db)) -> User:
-    """Simple dependency that extracts a bearer token from Authorization
-    header, decodes it and returns the corresponding User model.
+def _validate_user_and_token_claims(
+    payload: dict,
+    user: Optional[User],
+    *,
+    not_found_status: int = 401,
+) -> User:
+    if payload.get("type") == "refresh":
+        raise HTTPException(status_code=401, detail="Invalid token type")
+    if not user:
+        raise HTTPException(status_code=not_found_status, detail="User not found")
+    if getattr(user, "status", None) == "suspended":
+        raise HTTPException(status_code=403, detail="Cuenta suspendida")
+    if payload.get("tv") is not None:
+        expected_tv = int(getattr(user, "token_version", 1) or 1)
+        try:
+            token_tv = int(payload["tv"])
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=401, detail="Invalid token version")
+        if token_tv != expected_tv:
+            raise HTTPException(
+                status_code=401,
+                detail="Sesión revocada. Inicia sesión nuevamente.",
+            )
+    return user
 
-    This is intentionally lightweight for local development. In production
-    you'd verify token expiry, scopes and use proper error responses.
-    """
+
+def get_current_user(authorization: Optional[str] = Header(None), db: Session = Depends(get_db)) -> User:
+    """Extract bearer token, validate expiry/token_version, and return User."""
     if not authorization:
         raise HTTPException(status_code=401, detail="Missing Authorization header")
 
@@ -46,14 +67,11 @@ def get_current_user(authorization: Optional[str] = Header(None), db: Session = 
 
     token = parts[1]
     payload = _decode_token(token)
-    if not payload or "user_id" not in payload:
+    if not payload or "user_id" not in payload or payload.get("type") == "refresh":
         raise HTTPException(status_code=401, detail="Invalid token")
 
     user = db.query(User).filter(User.id == int(payload["user_id"])).first()
-    if not user:
-        raise HTTPException(status_code=401, detail="User not found")
-
-    return user
+    return _validate_user_and_token_claims(payload, user, not_found_status=401)
 
 
 def get_current_user_optional(authorization: Optional[str] = Header(None), db: Session = Depends(get_db)) -> Optional[User]:
@@ -68,11 +86,11 @@ def get_current_user_optional(authorization: Optional[str] = Header(None), db: S
     try:
         token = parts[1]
         payload = _decode_token(token)
-        if not payload or "user_id" not in payload:
+        if not payload or "user_id" not in payload or payload.get("type") == "refresh":
             return None
 
         user = db.query(User).filter(User.id == int(payload["user_id"])).first()
-        return user
+        return _validate_user_and_token_claims(payload, user, not_found_status=401)
     except Exception:
         return None
 
@@ -96,11 +114,11 @@ def get_current_user_object(token: str = Depends(oauth2_scheme), db: Session = D
     except JWTError:
         raise HTTPException(status_code=401, detail="Invalid authentication credentials")
     
+    if payload.get("type") == "refresh":
+        raise HTTPException(status_code=401, detail="Invalid authentication credentials")
+
     user = db.query(User).filter(User.id == user_id).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
-    
-    return user
+    return _validate_user_and_token_claims(payload, user, not_found_status=404)
 
 
 def require_admin(current_user: User) -> User:

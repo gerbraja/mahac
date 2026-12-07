@@ -1,11 +1,11 @@
 import React, { useState, useEffect } from 'react';
-import { Link, Outlet, useLocation, Navigate } from 'react-router-dom';
+import { Link, Outlet, useLocation, useNavigate, Navigate } from 'react-router-dom';
 import TeiLogo from '../TeiLogo';
 import './DashboardLayout.css';
 import MobileBottomNav from './MobileBottomNav';
 import ActionSheet from './ActionSheet';
 import DesktopNavbar from './DesktopNavbar';
-import { api } from '../../api/api';
+import { api, logoutSession } from '../../api/api';
 
 const DashboardLayout = () => {
   // Version Log
@@ -24,6 +24,7 @@ const DashboardLayout = () => {
   const [isMobile, setIsMobile] = useState(window.innerWidth < 768);
 
   const location = useLocation();
+  const navigate = useNavigate();
   
   // Mandatory Rating State
   const [pendingRatingOrder, setPendingRatingOrder] = useState(null);
@@ -277,6 +278,20 @@ const DashboardLayout = () => {
                 { to: '/dashboard/matrix', icon: '🔷', label: 'Matrices Forzadas', gradient: 'from-teal-500 to-teal-600' },
                 ...moreItems
               ], true)}
+              <div className="px-2 pt-3 border-t border-gray-100">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    closeSheet();
+                    await logoutSession(false);
+                    navigate('/login');
+                  }}
+                  className="w-full flex items-center justify-center gap-2 p-3 rounded-xl bg-red-50 text-red-700 border border-red-200 font-bold text-sm hover:bg-red-100 transition"
+                >
+                  <span>🚪</span>
+                  <span>Cerrar Sesión</span>
+                </button>
+              </div>
             </ActionSheet>
           </div>
         </div>

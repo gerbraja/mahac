@@ -1,4 +1,13 @@
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Request, status
+from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Request, Response, status
+from ..services.session_service import (
+    REFRESH_COOKIE_NAME,
+    clear_refresh_cookie,
+    hash_refresh_token,
+    issue_session,
+    revoke_all_user_sessions,
+    revoke_refresh_token,
+    rotate_refresh_session,
+)
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 from pydantic import BaseModel, Field, validator
@@ -88,7 +97,7 @@ router = APIRouter(prefix="/auth", tags=["Auth"])
 
 @router.post("/register")
 @limiter.limit("5/minute")
-def register(request: Request, data: RegisterData, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+def register(request: Request, response: Response, data: RegisterData, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
     """Register a user with all information at once."""
     try:
         # Validations
@@ -272,17 +281,15 @@ def register(request: Request, data: RegisterData, background_tasks: BackgroundT
             referral_link=referral_link_url
         )
 
-        # Generate token for auto-login (valid for 7 days)
-        token = jwt.encode({
-            "user_id": new_user.id,
-            "exp": datetime.utcnow() + timedelta(days=7)
-        }, SECRET_KEY, algorithm=ALGORITHM)
-        
+        # Issue short-lived access token + HttpOnly rotating refresh cookie
+        session_data = issue_session(db, new_user, response, request)
+
         return {
-            "message": "¡Registro exitoso!", 
+            "message": "¡Registro exitoso!",
             "id": new_user.id,
-            "access_token": token,
-            "token_type": "bearer",
+            "access_token": session_data["access_token"],
+            "token_type": session_data["token_type"],
+            "expires_in": session_data["expires_in"],
             "username": new_user.username,
             "referral_link": f"/usuario/{new_user.username}"
         }
@@ -348,6 +355,9 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
                 "status": merchant.status
             }
             
+        if payload.get("type") == "refresh":
+            raise HTTPException(status_code=401, detail="Invalid authentication credentials")
+
         user_id: int = payload.get("user_id")
         if user_id is None:
             raise HTTPException(status_code=401, detail="Invalid authentication credentials")
@@ -357,6 +367,11 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
     user = db.query(UserModel).filter(UserModel.id == user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
+    if getattr(user, "status", None) == "suspended":
+        raise HTTPException(status_code=403, detail="Cuenta suspendida")
+    if payload.get("tv") is not None:
+        if int(payload["tv"]) != int(getattr(user, "token_version", 1) or 1):
+            raise HTTPException(status_code=401, detail="Sesión revocada. Inicia sesión nuevamente.")
     
     # Normalize gender for frontend: DB stores 'M'/'F' but frontend expects 'male'/'female'/'other'
     def _gender_for_client(g):
@@ -467,7 +482,7 @@ def update_profile(data: UpdateProfileData, current_user: UserModel = Depends(ge
 
 @router.post("/login")
 @limiter.limit("10/minute")
-def login(request: Request, data: LoginData, db: Session = Depends(get_db)):
+def login(request: Request, response: Response, data: LoginData, db: Session = Depends(get_db)):
     try:
         # Find by username if provided, otherwise by email
         user = None
@@ -500,16 +515,13 @@ def login(request: Request, data: LoginData, db: Session = Depends(get_db)):
             db.rollback()
         
         
-        # Include is_admin and roles in token for admin panel access (valid for 7 days)
-        token = jwt.encode({
-            "user_id": user.id,
-            "is_admin": user.is_admin,
-            "admin_role": user.admin_role,
-            "admin_country": user.admin_country,
-            "exp": datetime.utcnow() + timedelta(days=7)
-        }, SECRET_KEY, algorithm=ALGORITHM)
-        
-        return {"access_token": token, "token_type": "bearer"}
+        if getattr(user, "status", None) == "suspended":
+            raise HTTPException(
+                status_code=403,
+                detail="Tu cuenta está suspendida. Contacta soporte.",
+            )
+
+        return issue_session(db, user, response, request)
     except HTTPException:
         raise
     except Exception as e:
@@ -537,8 +549,64 @@ class SetTransactionPinData(BaseModel):
     transaction_pin: str
 
 
+class LogoutData(BaseModel):
+    all_devices: bool = False
+
+
+@router.post("/refresh")
+@limiter.limit("30/minute")
+def refresh_session(request: Request, response: Response, db: Session = Depends(get_db)):
+    """Rotate HttpOnly refresh cookie and return a fresh short-lived access token."""
+    raw_token = request.cookies.get(REFRESH_COOKIE_NAME)
+    return rotate_refresh_session(db, raw_token, response, request)
+
+
+@router.post("/logout")
+def logout(
+    request: Request,
+    response: Response,
+    data: Optional[LogoutData] = None,
+    db: Session = Depends(get_db),
+):
+    """Revoke current refresh cookie or revoke all active sessions across devices."""
+    all_devices = bool(data and data.all_devices)
+    raw_token = request.cookies.get(REFRESH_COOKIE_NAME)
+
+    if all_devices:
+        target_user = None
+        auth_header = request.headers.get("authorization") or ""
+        if auth_header.lower().startswith("bearer "):
+            from ..utils.auth import _decode_token
+            payload = _decode_token(auth_header.split(None, 1)[1].strip())
+            if payload and payload.get("user_id") is not None and payload.get("type") != "refresh":
+                target_user = db.query(UserModel).filter(UserModel.id == int(payload["user_id"])).first()
+
+        if target_user is None and raw_token and raw_token.strip():
+            from ..database.models.refresh_token import RefreshToken
+            token_row = (
+                db.query(RefreshToken)
+                .filter(
+                    RefreshToken.token_hash == hash_refresh_token(raw_token.strip()),
+                    RefreshToken.revoked_at.is_(None),
+                )
+                .first()
+            )
+            if token_row:
+                target_user = db.query(UserModel).filter(UserModel.id == token_row.user_id).first()
+
+        if target_user is not None:
+            revoke_all_user_sessions(db, target_user)
+            db.commit()
+
+        clear_refresh_cookie(response, request)
+        return {"message": "Sesión cerrada en todos los dispositivos.", "all_devices": True}
+
+    revoke_refresh_token(db, raw_token, response, request)
+    return {"message": "Sesión cerrada exitosamente.", "all_devices": False}
+
+
 @router.put("/change-password")
-def change_password(data: ChangePasswordData, current_user: UserModel = Depends(get_current_user_object), db: Session = Depends(get_db)):
+def change_password(request: Request, response: Response, data: ChangePasswordData, current_user: UserModel = Depends(get_current_user_object), db: Session = Depends(get_db)):
     """Change user's access password."""
     
     # Verify current password
@@ -560,13 +628,17 @@ def change_password(data: ChangePasswordData, current_user: UserModel = Depends(
             detail="Error al procesar la nueva contraseña. Por favor intenta con una contraseña diferente."
         )
     
-    # Update password
+    # Update password, revoke all existing sessions, and issue fresh rotated session
     current_user.password = hashed
-    
+
     try:
-        db.commit()
+        revoke_all_user_sessions(db, current_user)
+        session_data = issue_session(db, current_user, response, request)
         db.refresh(current_user)
-        return {"message": "Contraseña actualizada exitosamente"}
+        return {
+            "message": "Contraseña actualizada exitosamente",
+            **session_data,
+        }
     except Exception as e:
         db.rollback()
         print(f"Error updating password: {str(e)}")
@@ -697,10 +769,11 @@ def reset_password(request: Request, data: ResetPasswordData, db: Session = Depe
     validate_new_password(data.new_password, "La nueva contraseña")
         
     try:
-        # Hash new password
+        # Hash new password and revoke all active sessions immediately
         user.password = pwd_context.hash(data.new_password)
         user.reset_token = None
         user.reset_token_expires = None
+        revoke_all_user_sessions(db, user)
         db.commit()
         return {"message": "Contraseña actualizada exitosamente."}
     except Exception as e:
@@ -757,16 +830,37 @@ def magic_merchant_login(request: Request, data: MagicTokenData, db: Session = D
     }
 
 @router.get("/firebase-token")
-def get_firebase_token(current_user: UserModel = Depends(get_current_user_object)):
-    """Generate a Firebase Custom Token for the authenticated user to access Realtime Database securely."""
+def get_firebase_token(
+    current_user: UserModel = Depends(get_current_user_object),
+    db: Session = Depends(get_db),
+):
+    """Generate a Firebase Custom Token with role/ownership claims for RTDB security rules."""
     from firebase_admin import auth as firebase_auth
     from backend.utils.firebase_init import init_firebase_app
+    from backend.database.models.transport import Vehicle, VehicleStatus
 
     init_firebase_app()
-            
+
+    approved_vehicle = (
+        db.query(Vehicle.id)
+        .filter(
+            Vehicle.user_id == current_user.id,
+            Vehicle.status.in_([VehicleStatus.APPROVED.value, "approved"]),
+        )
+        .first()
+    )
+    claims = {
+        "user_id": int(current_user.id),
+        "is_driver": bool(approved_vehicle is not None),
+        "is_admin": bool(getattr(current_user, "is_admin", False)),
+    }
+
     try:
-        custom_token = firebase_auth.create_custom_token(str(current_user.id))
-        return {"token": custom_token.decode('utf-8') if isinstance(custom_token, bytes) else custom_token}
+        custom_token = firebase_auth.create_custom_token(str(current_user.id), claims)
+        return {
+            "token": custom_token.decode('utf-8') if isinstance(custom_token, bytes) else custom_token,
+            "claims": claims,
+        }
     except Exception as e:
         print(f"Error creating Firebase token: {e}")
         raise HTTPException(status_code=500, detail="Error generating secure token")
