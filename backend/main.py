@@ -1,13 +1,26 @@
 from contextlib import asynccontextmanager
+import logging
 import os
+import time
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from slowapi.errors import RateLimitExceeded
 
+from backend.utils.logging_config import (
+    configure_logging,
+    init_sentry,
+    request_id_ctx,
+    sanitize_request_id,
+)
+
+configure_logging()
+init_sentry()
+logger = logging.getLogger(__name__)
+
 from backend.database.connection import Base, engine
 from backend.database.schema_patches import run_startup_db_bootstrap
 from backend.services.background_tasks import start_background_tasks, stop_background_tasks
-from backend.utils.rate_limit import limiter, rate_limit_exceeded_handler
+from backend.utils.rate_limit import get_client_ip, limiter, rate_limit_exceeded_handler
 from backend.routers.payments import router as payments_router
 from backend.routers import wallet
 from backend.routers import admin
@@ -23,7 +36,7 @@ ENABLE_API_DOCS = os.getenv("ENABLE_API_DOCS", "false").lower() == "true"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    print("[MAIN] FastAPI lifespan startup fired - SAFE MODE", flush=True)
+    logger.info("FastAPI lifespan startup fired - SAFE MODE")
     run_startup_db_bootstrap(engine)
     tasks = [] if os.getenv("TESTING") == "true" else start_background_tasks()
     try:
@@ -85,7 +98,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
-    expose_headers=["X-Total-Count", "X-Limit", "X-Offset", "X-Has-More"],
+    expose_headers=["X-Total-Count", "X-Limit", "X-Offset", "X-Has-More", "X-Request-ID"],
 )
 
 # ========================================================
@@ -155,160 +168,197 @@ async def security_and_anti_scraping_middleware(request, call_next):
     return response
 
 
-print("DEBUG: [MAIN] Importing payments router...", flush=True)
+@app.middleware("http")
+async def request_context_and_logging_middleware(request, call_next):
+    req_id = sanitize_request_id(request.headers.get("x-request-id"))
+    token = request_id_ctx.set(req_id)
+    request.state.request_id = req_id
+    start = time.perf_counter()
+    client_ip = get_client_ip(request)
+    try:
+        response = await call_next(request)
+    except Exception:
+        latency_s = time.perf_counter() - start
+        logger.exception(
+            "Unhandled HTTP request exception",
+            extra={
+                "event": "http_request_error",
+                "method": request.method,
+                "path": request.url.path,
+                "latency_ms": round(latency_s * 1000, 2),
+                "client_ip": client_ip,
+                "request_id": req_id,
+            },
+        )
+        raise
+    else:
+        latency_s = time.perf_counter() - start
+        latency_ms = round(latency_s * 1000, 2)
+        response.headers["X-Request-ID"] = req_id
+        status_code = response.status_code
+        log_fn = (
+            logger.error
+            if status_code >= 500
+            else (logger.warning if status_code >= 400 else logger.info)
+        )
+        log_fn(
+            "%s %s -> %s (%.2fms)",
+            request.method,
+            request.url.path,
+            status_code,
+            latency_ms,
+            extra={
+                "event": "http_request",
+                "method": request.method,
+                "path": request.url.path,
+                "status_code": status_code,
+                "latency_ms": latency_ms,
+                "client_ip": client_ip,
+                "request_id": req_id,
+                "httpRequest": {
+                    "requestMethod": request.method,
+                    "requestUrl": str(request.url.path),
+                    "status": status_code,
+                    "remoteIp": client_ip,
+                    "latency": f"{latency_s:.4f}s",
+                },
+            },
+        )
+        return response
+    finally:
+        request_id_ctx.reset(token)
+
+
 # Payments router (webhook + create/get endpoints)
 app.include_router(payments_router)
 
-print("DEBUG: [MAIN] Importing wallet router...", flush=True)
 # Wallet router
 app.include_router(wallet.router, prefix="/api")
 
-print("DEBUG: [MAIN] Importing admin router...", flush=True)
 # Admin router (Manual Triggers)
 app.include_router(admin.router)
 
-print("DEBUG: [MAIN] Importing categories router...", flush=True)
 # Categories router (mounted under /api/categories)
 app.include_router(categories_router.router, prefix="/api", tags=["Categories"])
 
-print("DEBUG: [MAIN] Importing products router...", flush=True)
 # Products router
 from backend.routers import products
 app.include_router(products.router, prefix="/api")
 
-print("DEBUG: [MAIN] Importing orders router...", flush=True)
 # Orders router
 from backend.routers import orders
 app.include_router(orders.router)
 
-print("DEBUG: [MAIN] Importing shipping router...", flush=True)
 # Shipping router
 from backend.routers import shipping
 app.include_router(shipping.router)
 
-print("DEBUG: [MAIN] Importing auth router...", flush=True)
 # Auth router (registration and login)
 app.include_router(auth.router)
 
-print("DEBUG: [MAIN] Importing binary router...", flush=True)
 # Binary router (pre-registration in binary plan)
 app.include_router(binary.router, prefix="/api")
 
-print("DEBUG: [MAIN] Importing millionaire router...", flush=True)
 # Millionaire router (Binary Millionaire plan)
 from backend.routers import millionaire
 app.include_router(millionaire.router)
 
-print("DEBUG: [MAIN] Importing forced_matrix router...", flush=True)
 # Forced Matrix router (9-level matrix system)
 from backend.routers import forced_matrix
 app.include_router(forced_matrix.router)
 
-print("DEBUG: [MAIN] Importing unilevel router...", flush=True)
 # Unilevel router (7-level unilevel system)
 from backend.routers import unilevel
 app.include_router(unilevel.router)
 
-print("DEBUG: [MAIN] Importing marketing router...", flush=True)
 # Marketing router (bubbles)
 from backend.routers import marketing
 app.include_router(marketing.router)
 
-print("DEBUG: [MAIN] Importing ws_notifications router...", flush=True)
 # WebSocket notifications
 from backend.routers.ws_notifications import router as ws_notifications_router
 app.include_router(ws_notifications_router)
 
-print("DEBUG: [MAIN] Importing public_stats router...", flush=True)
 # Public stats (for homepage)
 from backend.routers import public_stats_endpoint
 app.include_router(public_stats_endpoint.router)
 from backend.routers import admin_pools
 app.include_router(admin_pools.router)
 
-print("DEBUG: [MAIN] Importing pickup_points router...", flush=True)
 # Pickup Points router
 from backend.routers import pickup_points
 app.include_router(pickup_points.router)
 
-print("DEBUG: [MAIN] Importing fix_balance router...", flush=True)
 # Data Fix Endpoint (Admin)
 from backend.routers import fix_balance
 app.include_router(fix_balance.router)
 
-print("DEBUG: [MAIN] Importing upgrade router...", flush=True)
 # Upgrade Router (Package Advances)
 from backend.routers import upgrade
 app.include_router(upgrade.router)
 
-print("DEBUG: [MAIN] Importing KYC router...", flush=True)
 # KYC Router (AI Document Validation)
 from backend.routers import kyc
 app.include_router(kyc.router)
 
-print("DEBUG: [MAIN] Importing suppliers router...", flush=True)
 # Suppliers Router
 from backend.routers import suppliers
 app.include_router(suppliers.router, prefix="/api")
 
-print("DEBUG: [MAIN] Importing logistics router...", flush=True)
 # Logistics / Consolidated Shipping Router
 from backend.routers import logistics
 app.include_router(logistics.router)
 
-print("DEBUG: [MAIN] Importing promotions router...", flush=True)
 # Travel Promotions Router
 from backend.routers import promotions as promotions_router
 app.include_router(promotions_router.router)
 
-print("DEBUG: [MAIN] Importing merchants router...", flush=True)
 # Allied Merchants Router
 from backend.routers import merchants as merchants_router
 app.include_router(merchants_router.router, prefix="/api")
 
-print("DEBUG: [MAIN] Importing admin_merchants router...", flush=True)
 # Admin Allied Merchants Router
 from backend.routers import admin_merchants as admin_merchants_router, admin_merchants_directory
 app.include_router(admin_merchants_router.router, prefix="/api")
 app.include_router(admin_merchants_directory.router, prefix="/api")
 
-print("DEBUG: [MAIN] Importing allied_commerce router...", flush=True)
 from backend.routers import allied_commerce as allied_commerce_router
 app.include_router(allied_commerce_router.router, prefix="/api")
 
-print("DEBUG: [MAIN] Importing stores router...", flush=True)
 from backend.routers import stores as stores_router
 app.include_router(stores_router.router, prefix="/api")
 
-print("DEBUG: [MAIN] Importing merchant_orders router...", flush=True)
 from backend.routers import merchant_orders as merchant_orders_router
 app.include_router(merchant_orders_router.router, prefix="/api")
 
-print("DEBUG: [MAIN] Importing transport router...", flush=True)
 from backend.routers import transport as transport_router
 app.include_router(transport_router.router, prefix="/api")
 
-print("DEBUG: [MAIN] Importing media router...", flush=True)
 from backend.routers import media as media_router
 app.include_router(media_router.router, prefix="/api")
 
-print("DEBUG: [MAIN] Importing exchange_rates router...", flush=True)
 from backend.routers import exchange_rates as exchange_rates_router
 app.include_router(exchange_rates_router.router)
 
-print("DEBUG: [MAIN] Importing cron router...", flush=True)
 from backend.routers import cron as cron_router
 app.include_router(cron_router.router)
 
-print("DEBUG: [MAIN] Importing ledger router...", flush=True)
 from backend.routers import ledger as ledger_router
 app.include_router(ledger_router.router)
 
-print("DEBUG: [MAIN] All routers imported. Startup complete.", flush=True)
+logger.info("FastAPI router registration complete")
 
 # ========================================================
-# TEST ENDPOINT
+# HEALTH & ROOT ENDPOINTS
 # ========================================================
 @app.get("/")
 def root():
     return {"message": "Welcome to the TEI Shopping Center Backend 🚀", "version": "1.0.1"}
+
+
+@app.get("/healthz", tags=["Health"])
+def healthz():
+    return {
+        "status": "ok",
+        "service": os.getenv("K_SERVICE", "mlm-backend"),
+    }

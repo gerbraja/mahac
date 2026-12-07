@@ -1,6 +1,9 @@
+import logging
 import os
 import uuid
 from sqlalchemy import text
+
+logger = logging.getLogger(__name__)
 
 from backend.database.connection import Base
 from backend.database.models.product import Product  # noqa: F401
@@ -256,9 +259,9 @@ def apply_startup_schema_patches(target_engine) -> None:
     try:
         with target_engine.begin() as conn:
             apply_schema_statements(conn)
-        print("[MAIN] Applied consolidated schema patches successfully", flush=True)
+        logger.info("Applied consolidated schema patches successfully")
     except Exception as e:
-        print(f"[MAIN] Warning applying schema patches: {e}", flush=True)
+        logger.warning("Warning applying schema patches: %s", e)
 
 
 def backfill_merchant_magic_tokens(target_engine) -> None:
@@ -276,7 +279,7 @@ def backfill_merchant_magic_tokens(target_engine) -> None:
                     {"tok": str(uuid.uuid4()), "mid": row[0]},
                 )
     except Exception as _m_err:
-        print(f"[MAIN] Could not batch update magic_tokens: {_m_err}", flush=True)
+        logger.warning("Could not batch update magic_tokens: %s", _m_err)
 
 
 def run_startup_db_bootstrap(target_engine) -> None:
@@ -286,10 +289,10 @@ def run_startup_db_bootstrap(target_engine) -> None:
 
     if os.getenv("RUN_STARTUP_DDL", "true").lower() == "true":
         try:
-            print("[MAIN] Running Base.metadata.create_all(bind=engine)", flush=True)
+            logger.info("Running Base.metadata.create_all(bind=engine)")
             Base.metadata.create_all(bind=target_engine)
         except Exception as _create_err:
-            print(f"[MAIN] Warning during Base.metadata.create_all: {_create_err}", flush=True)
+            logger.warning("Warning during Base.metadata.create_all: %s", _create_err)
         apply_startup_schema_patches(target_engine)
 
     backfill_merchant_magic_tokens(target_engine)

@@ -1,8 +1,11 @@
 import asyncio
 import calendar
 from datetime import datetime, timedelta
+import logging
 import os
 from typing import Any, Dict, Optional
+
+logger = logging.getLogger(__name__)
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -178,14 +181,14 @@ async def auto_sync_trm_task():
     await asyncio.sleep(5)
     from backend.database.connection import SessionLocal
 
-    print("[TRM-AUTO-SYNC] Ejecutando verificación de TRM en inicio...", flush=True)
+    logger.info("TRM auto-sync startup check triggered")
     db = SessionLocal()
     try:
         res = await run_sync_trm_job(db)
-        print(f"[TRM-AUTO-SYNC] Resultado: {res}", flush=True)
-    except Exception as e:
+        logger.info("TRM auto-sync completed", extra={"result": res})
+    except Exception:
         db.rollback()
-        print(f"[TRM-AUTO-SYNC] Error durante la sincronización: {e}", flush=True)
+        logger.exception("TRM auto-sync failed")
     finally:
         db.close()
 
@@ -206,17 +209,11 @@ async def auto_sync_allied_commerces_task():
 
     while True:
         try:
-            print(
-                "[MAP-AUTO-SYNC] Ejecutando sincronización de Comercios Aliados para el Mapa...",
-                flush=True,
-            )
+            logger.info("Running allied commerces map sync")
             res = await asyncio.to_thread(_run_sync_allied_commerces)
-            print(
-                f"[MAP-AUTO-SYNC] Sincronización exitosa: {res.get('synced', 0)} comercios procesados.",
-                flush=True,
-            )
-        except Exception as e:
-            print(f"[MAP-AUTO-SYNC] Error durante la sincronización: {e}", flush=True)
+            logger.info("Allied commerces sync completed", extra={"synced": res.get("synced", 0)})
+        except Exception:
+            logger.exception("Allied commerces sync failed")
 
         await asyncio.sleep(6 * 3600)
 
@@ -239,24 +236,22 @@ async def auto_monthly_fiscal_closing_task():
             now_co = now_bogota()
             last_day_of_month = calendar.monthrange(now_co.year, now_co.month)[1]
             if now_co.day == last_day_of_month and now_co.hour >= 23:
-                print(
-                    f"[FISCAL-CLOSING-CRON] Ejecutando Cierre Fiscal Mensual automático {now_co.year}-{now_co.month:02d} (23:00h CO)...",
-                    flush=True,
-                )
+                period = f"{now_co.year}-{now_co.month:02d}"
+                logger.info("Running automatic monthly fiscal closing", extra={"period": period})
                 try:
                     res = await asyncio.to_thread(
                         _run_monthly_fiscal_closing, now_co.year, now_co.month
                     )
-                    print(
-                        f"[FISCAL-CLOSING-CRON] Completado: {res.get('message')}",
-                        flush=True,
+                    logger.info(
+                        "Monthly fiscal closing completed",
+                        extra={"period": period, "detail": res.get("message")},
                     )
                 except ClosingAlreadyExecutedError:
                     pass
-                except Exception as inner_e:
-                    print(f"[FISCAL-CLOSING-CRON] Error: {inner_e}", flush=True)
-        except Exception as e:
-            print(f"[FISCAL-CLOSING-CRON] Error en ciclo: {e}", flush=True)
+                except Exception:
+                    logger.exception("Monthly fiscal closing failed", extra={"period": period})
+        except Exception:
+            logger.exception("Monthly fiscal closing loop error")
 
         await asyncio.sleep(20 * 60)
 

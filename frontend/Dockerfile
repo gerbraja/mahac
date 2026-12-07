@@ -1,20 +1,22 @@
 # Build Stage
-FROM node:18-slim as build
+FROM node:18-slim AS build
 
 WORKDIR /app
 
-COPY package.json ./
-RUN npm install
+COPY package.json package-lock.json ./
+RUN npm ci
 
 COPY . .
 ENV NODE_OPTIONS=--max-old-space-size=3072
 RUN npm run build
 
-# Production Stage
-FROM nginx:alpine
+# Production Stage (unprivileged nginx user UID 101 listening on 8080)
+FROM nginxinc/nginx-unprivileged:alpine
 
-COPY --from=build /app/dist /usr/share/nginx/html
-COPY nginx.conf /etc/nginx/conf.d/default.conf
+COPY --chown=101:101 --from=build /app/dist /usr/share/nginx/html
+COPY --chown=101:101 nginx.conf /etc/nginx/conf.d/default.conf
+
+USER 101
 
 EXPOSE 8080
 CMD ["nginx", "-g", "daemon off;"]

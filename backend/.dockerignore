@@ -1,5 +1,7 @@
-__pycache__
-*.pyc
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*.pyo
 .env
 .env.*
 *.env
@@ -8,10 +10,13 @@ venv
 env
 .git
 .pytest_cache
+.coverage
+htmlcov/
 *.log
 *.db
 *.sqlite*
 uploads/
+tests/
 password_error.log
 database/firebase-key.json
 *firebase*.json

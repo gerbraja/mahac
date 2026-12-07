@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field, validator
 from typing import Optional
 from argon2 import PasswordHasher
 from jose import jwt
+import logging
 import os
 import secrets
 from datetime import datetime, timedelta
@@ -24,9 +25,12 @@ from ..database.models.binary_global import BinaryGlobalMember
 from ..utils.websocket_manager import manager
 from ..database.models.honor_rank import HonorRank, UserHonor
 from ..utils.email_service import send_welcome_email
+from ..utils.logging_config import mask_email
 from ..utils.rate_limit import limiter
 from passlib.context import CryptContext
 from ..utils.email_service import send_password_reset_email
+
+logger = logging.getLogger(__name__)
 
 # Password handling
 pwd_context = CryptContext(schemes=["argon2", "bcrypt"], deprecated="auto")
@@ -142,7 +146,10 @@ def register(request: Request, response: Response, data: RegisterData, backgroun
         ).count()
 
         if daily_referrals >= 20:
-            print(f"⚠️ Limit reached for referrer {referer.username}: {daily_referrals} today")
+            logger.warning(
+                "Daily referral limit reached",
+                extra={"referer_id": referer.id, "daily_referrals": daily_referrals},
+            )
             raise HTTPException(
                 status_code=400, 
                 detail="Este patrocinador ha alcanzado su límite diario de registros (20). Por favor intenta de nuevo mañana o contacta soporte."
@@ -152,13 +159,7 @@ def register(request: Request, response: Response, data: RegisterData, backgroun
         try:
             hashed_password = pwd_context.hash(data.password)
         except Exception as hash_error:
-            print(f"Password hashing error: {hash_error}")
-            # DEBUG: Write error to file to see what's happening
-            try:
-                with open("password_error.log", "a") as f:
-                    f.write(f"Error hashing: {type(hash_error).__name__}: {str(hash_error)}\n")
-            except:
-                pass
+            logger.exception("Password hashing error during registration: %s", type(hash_error).__name__)
             raise HTTPException(
                 status_code=400, 
                 detail="Error al procesar la contraseña. Intente con otra o contacte soporte."
@@ -209,9 +210,9 @@ def register(request: Request, response: Response, data: RegisterData, backgroun
         try:
             from ..mlm.services.binary_service import register_in_binary_global
             register_in_binary_global(db, new_user.id)
-            print(f"✅ User {new_user.id} registered in Binary Global (pre-affiliate)")
-        except Exception as e:
-            print(f"❌ Error registering in Binary Global: {e}")
+            logger.info("User registered in Binary Global (pre-affiliate)", extra={"user_id": new_user.id})
+        except Exception:
+            logger.exception("Error registering user in Binary Global", extra={"user_id": new_user.id})
             # db.rollback() # Don't rollback user creation if network fails, just log it. Fix later.
 
         # 2. Unilevel Network (Universal Access)
@@ -230,18 +231,18 @@ def register(request: Request, response: Response, data: RegisterData, backgroun
             db.add(new_uni)
             # db.commit() # Commit handled at end or implicitly? flushing is safer
             db.flush()
-            print(f"✅ User {new_user.id} registered in Unilevel Network")
-        except Exception as e:
-             print(f"❌ Error registering in Unilevel: {e}")
+            logger.info("User registered in Unilevel Network", extra={"user_id": new_user.id})
+        except Exception:
+            logger.exception("Error registering user in Unilevel Network", extra={"user_id": new_user.id})
 
         # 3. Millionaire Binary (Universal Access)
         try:
             from ..mlm.services.binary_millionaire_service import register_in_millionaire
             # This service handles sponsor lookup and placement logic internally
             register_in_millionaire(db, new_user.id)
-            print(f"✅ User {new_user.id} registered in Millionaire Binary")
-        except Exception as e:
-             print(f"❌ Error registering in Millionaire Binary: {e}")
+            logger.info("User registered in Millionaire Binary", extra={"user_id": new_user.id})
+        except Exception:
+            logger.exception("Error registering user in Millionaire Binary", extra={"user_id": new_user.id})
 
         # Commit all network registrations
         db.commit()
@@ -268,7 +269,7 @@ def register(request: Request, response: Response, data: RegisterData, backgroun
             # Broadcast to connected clients (fire and forget)
             asyncio.create_task(manager.broadcast(notification_data))
         except Exception as e:
-            print(f"Error sending WebSocket notification: {e}")
+            logger.warning("Error sending WebSocket registration notification: %s", e)
         
         # Send Welcome Email (Background Task)
         # We pass necessary info so we don't rely on DB objects inside async task (avoid detachment issues)
@@ -297,12 +298,10 @@ def register(request: Request, response: Response, data: RegisterData, backgroun
     except HTTPException:
         # Re-raise HTTP exceptions as-is
         raise
-    except Exception as e:
+    except Exception:
         # Log the error and rollback
         db.rollback()
-        print(f"ERROR in register: {str(e)}")
-        import traceback
-        traceback.print_exc()
+        logger.exception("Unhandled error in /auth/register")
         raise HTTPException(
             status_code=500, 
             detail="Error al registrar. Por favor intenta de nuevo. Si el problema persiste, contacta soporte."
@@ -525,10 +524,8 @@ def login(request: Request, response: Response, data: LoginData, db: Session = D
     except HTTPException:
         raise
     except Exception as e:
-        print(f"ERROR in login: {type(e).__name__}: {e}")
-        import traceback
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"Internal server error")
+        logger.exception("Unhandled error in /auth/login: %s", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 # NOTE: The second @router.get("/me") that was here has been REMOVED.
@@ -622,7 +619,7 @@ def change_password(request: Request, response: Response, data: ChangePasswordDa
     try:
         hashed = pwd_context.hash(data.new_password)
     except Exception as hash_error:
-        print(f"Password hashing error: {hash_error}")
+        logger.exception("Password hashing error during change-password: %s", type(hash_error).__name__)
         raise HTTPException(
             status_code=400,
             detail="Error al procesar la nueva contraseña. Por favor intenta con una contraseña diferente."
@@ -641,7 +638,7 @@ def change_password(request: Request, response: Response, data: ChangePasswordDa
         }
     except Exception as e:
         db.rollback()
-        print(f"Error updating password: {str(e)}")
+        logger.exception("Error updating password: %s", type(e).__name__)
         raise HTTPException(
             status_code=500,
             detail=f"Error al actualizar la contraseña: {str(e)}"
@@ -675,7 +672,7 @@ def set_transaction_pin(data: SetTransactionPinData, current_user: UserModel = D
     try:
         hashed_pin = pwd_context.hash(data.transaction_pin)
     except Exception as hash_error:
-        print(f"PIN hashing error: {hash_error}")
+        logger.exception("PIN hashing error: %s", type(hash_error).__name__)
         raise HTTPException(
             status_code=400,
             detail="Error al procesar la clave de transacción. Por favor intenta de nuevo."
@@ -690,7 +687,7 @@ def set_transaction_pin(data: SetTransactionPinData, current_user: UserModel = D
         return {"message": "Clave de transacción configurada exitosamente"}
     except Exception as e:
         db.rollback()
-        print(f"Error setting transaction PIN: {str(e)}")
+        logger.exception("Error setting transaction PIN: %s", type(e).__name__)
         raise HTTPException(
             status_code=500,
             detail="Error al configurar la clave de transacción. Por favor intenta de nuevo."
@@ -698,9 +695,6 @@ def set_transaction_pin(data: SetTransactionPinData, current_user: UserModel = D
 
 
 # ==================== PASSWORD RECOVERY ====================
-import secrets
-from ..utils.email_service import send_password_reset_email
-
 FRONTEND_URL = os.getenv("FRONTEND_URL", "https://tuempresainternacional.com")
 
 
@@ -722,7 +716,8 @@ def forgot_password(request: Request, data: ForgotPasswordData, background_tasks
     """
     try:
         email_to_search = data.email.strip().lower()
-        print(f"FORGOT-PASSWORD: Búsqueda de email '{email_to_search}'")
+        masked = mask_email(email_to_search)
+        logger.info("Password reset request received", extra={"email_masked": masked})
         user = db.query(UserModel).filter(func.lower(func.trim(UserModel.email)) == email_to_search).first()
 
         if user:
@@ -735,12 +730,10 @@ def forgot_password(request: Request, data: ForgotPasswordData, background_tasks
 
             reset_link = f"{FRONTEND_URL}/reset-password?token={token}"
             background_tasks.add_task(send_password_reset_email, to_email=user.email, reset_link=reset_link)
-            print(f"Password reset token generated and email queued for user {user.email}")
-        else:
-            print(f"Forgot-password requested for non-existing email: {data.email}")
+            logger.info("Password reset email queued", extra={"user_id": user.id, "email_masked": masked})
 
     except Exception as e:
-        import traceback; print(f"Error in forgot_password: {type(e).__name__}: {str(e)}", flush=True); traceback.print_exc()
+        logger.exception("Error processing /auth/forgot-password: %s", type(e).__name__)
         # Still return success to not leak info
 
     # Always return the same message
@@ -778,7 +771,7 @@ def reset_password(request: Request, data: ResetPasswordData, db: Session = Depe
         return {"message": "Contraseña actualizada exitosamente."}
     except Exception as e:
         db.rollback()
-        print(f"Error resetting password: {e}")
+        logger.exception("Error resetting password: %s", type(e).__name__)
         raise HTTPException(status_code=500, detail="Error al restablecer la contraseña.")
 
 # NOTE: The second @router.get("/me") that was here has been REMOVED.
@@ -862,5 +855,5 @@ def get_firebase_token(
             "claims": claims,
         }
     except Exception as e:
-        print(f"Error creating Firebase token: {e}")
+        logger.exception("Error creating Firebase token: %s", type(e).__name__)
         raise HTTPException(status_code=500, detail="Error generating secure token")
