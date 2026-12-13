@@ -80,6 +80,26 @@ def test_cloudbuild_yaml_full_pipeline_dag_and_artifact_registry():
     assert subs.get("_AR_REPO") == "cloud-run-source-deploy"
     assert subs.get("_FRONTEND_BUCKET") == "tuempresainternacional-frontend"
 
+    public_vite_vars = (
+        "VITE_GOOGLE_MAPS_API_KEY",
+        "VITE_FIREBASE_API_KEY",
+        "VITE_FIREBASE_AUTH_DOMAIN",
+        "VITE_FIREBASE_DATABASE_URL",
+        "VITE_FIREBASE_PROJECT_ID",
+        "VITE_FIREBASE_STORAGE_BUCKET",
+        "VITE_FIREBASE_MESSAGING_SENDER_ID",
+        "VITE_FIREBASE_APP_ID",
+    )
+    fe_build_env = "\n".join(steps_by_id["frontend-build"].get("env", []))
+    fe_img_args = "\n".join(steps_by_id["build-frontend-image"].get("args", []))
+    fe_dockerfile = (FRONTEND_DIR / "Dockerfile").read_text(encoding="utf-8")
+    for var_name in public_vite_vars:
+        assert subs.get(f"_{var_name}") == ""
+        assert f"{var_name}=${{_{var_name}}}" in fe_build_env
+        assert f"{var_name}=${{_{var_name}}}" in fe_img_args
+        assert f"ARG {var_name}=\"\"" in fe_dockerfile
+        assert f"ENV {var_name}=${{{var_name}}}" in fe_dockerfile
+
 
 def test_github_actions_ci_workflow_valid_and_modernized():
     wf_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
@@ -147,9 +167,10 @@ def test_setup_cloud_build_trigger_script_dry_run_and_commands():
     iam_cmds = setup_cloud_build_trigger.build_iam_commands()
     joined_iam = [" ".join(c) for c in iam_cmds]
     assert any("cloudbuild.googleapis.com" in s and "artifactregistry.googleapis.com" in s for s in joined_iam)
-    assert any("roles/run.admin" in s for s in joined_iam)
-    assert any("roles/artifactregistry.writer" in s for s in joined_iam)
-    assert any("roles/iam.serviceAccountUser" in s for s in joined_iam)
+    assert any("roles/logging.logWriter" in s and "--condition=None" in s for s in joined_iam)
+    assert any("roles/run.admin" in s and "--condition=None" in s for s in joined_iam)
+    assert any("roles/artifactregistry.writer" in s and "--condition=None" in s for s in joined_iam)
+    assert any("roles/iam.serviceAccountUser" in s and "--condition=None" in s for s in joined_iam)
     assert any("roles/storage.objectAdmin" in s for s in joined_iam)
 
     gen1_cmd = " ".join(setup_cloud_build_trigger.build_trigger_command(mode="gen1"))
@@ -168,6 +189,7 @@ def test_setup_cloud_build_trigger_script_dry_run_and_commands():
     )
     assert "--region=us-central1" in gen2_cmd
     assert "/connections/github-conn/repositories/gerbraja-mahac" in gen2_cmd
+    assert "--service-account=projects/tei-mlm-prod/serviceAccounts/" in gen2_cmd
     assert "--substitutions=_VITE_SENTRY_DSN=https://pubkey@o123.ingest.us.sentry.io/456" in gen2_cmd
 
     with pytest.raises(ValueError):

@@ -32,9 +32,9 @@ def build_iam_commands(
     runtime_sa: str = RUNTIME_SA,
     frontend_bucket: str = FRONTEND_BUCKET,
 ) -> List[List[str]]:
-    """Build idempotent gcloud commands to enable APIs and grant deploy roles to Cloud Build SA."""
+    """Build idempotent gcloud commands to enable APIs and grant deploy roles."""
     gcloud = _resolve_gcloud()
-    return [
+    commands: List[List[str]] = [
         [
             gcloud,
             "services",
@@ -43,44 +43,52 @@ def build_iam_commands(
             "run.googleapis.com",
             "artifactregistry.googleapis.com",
             f"--project={project_id}",
-        ],
-        [
-            gcloud,
-            "projects",
-            "add-iam-policy-binding",
-            project_id,
-            f"--member=serviceAccount:{cloudbuild_sa}",
-            "--role=roles/run.admin",
-        ],
-        [
-            gcloud,
-            "projects",
-            "add-iam-policy-binding",
-            project_id,
-            f"--member=serviceAccount:{cloudbuild_sa}",
-            "--role=roles/artifactregistry.writer",
-        ],
-        [
-            gcloud,
-            "iam",
-            "service-accounts",
-            "add-iam-policy-binding",
-            runtime_sa,
-            f"--project={project_id}",
-            f"--member=serviceAccount:{cloudbuild_sa}",
-            "--role=roles/iam.serviceAccountUser",
-        ],
-        [
-            gcloud,
-            "storage",
-            "buckets",
-            "add-iam-policy-binding",
-            f"gs://{frontend_bucket}",
-            f"--project={project_id}",
-            f"--member=serviceAccount:{cloudbuild_sa}",
-            "--role=roles/storage.objectAdmin",
-        ],
+        ]
     ]
+
+    service_accounts = list(dict.fromkeys([cloudbuild_sa, runtime_sa]))
+    for sa in service_accounts:
+        project_roles = ["roles/run.admin", "roles/artifactregistry.writer"]
+        if sa == runtime_sa:
+            project_roles.insert(0, "roles/logging.logWriter")
+        for role in project_roles:
+            commands.append(
+                [
+                    gcloud,
+                    "projects",
+                    "add-iam-policy-binding",
+                    project_id,
+                    f"--member=serviceAccount:{sa}",
+                    f"--role={role}",
+                    "--condition=None",
+                ]
+            )
+        commands.append(
+            [
+                gcloud,
+                "iam",
+                "service-accounts",
+                "add-iam-policy-binding",
+                runtime_sa,
+                f"--project={project_id}",
+                f"--member=serviceAccount:{sa}",
+                "--role=roles/iam.serviceAccountUser",
+                "--condition=None",
+            ]
+        )
+        commands.append(
+            [
+                gcloud,
+                "storage",
+                "buckets",
+                "add-iam-policy-binding",
+                f"gs://{frontend_bucket}",
+                f"--project={project_id}",
+                f"--member=serviceAccount:{sa}",
+                "--role=roles/storage.objectAdmin",
+            ]
+        )
+    return commands
 
 
 def build_trigger_command(
@@ -94,6 +102,7 @@ def build_trigger_command(
     mode: str = "gen1",
     connection_name: str = "",
     frontend_sentry_dsn: str = "",
+    runtime_sa: str = RUNTIME_SA,
 ) -> List[str]:
     """Build a Cloud Build GitHub trigger creation command (Gen1 or Gen2)."""
     gcloud = _resolve_gcloud()
@@ -123,6 +132,7 @@ def build_trigger_command(
                 f"--region={region}",
                 f"--name={trigger_name}",
                 f"--repository={repository_resource}",
+                f"--service-account=projects/{project_id}/serviceAccounts/{runtime_sa}",
             ]
         )
     else:
@@ -217,6 +227,7 @@ def main() -> int:
         frontend_sentry_dsn=(os.getenv(args.frontend_sentry_dsn_env) or "").strip()
         if args.apply
         else "",
+        runtime_sa=args.runtime_sa,
     )
 
     if not args.apply:
