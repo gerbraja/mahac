@@ -1,33 +1,42 @@
 steps:
-  # 1. Backend Quality Gate (Pytest + Firebase Rules Dry-Run)
+  # 1. Backend Quality Gate (Pytest + Firebase Rules + Alembic + Infra Dry-Runs)
   - name: 'python:3.10-slim'
     id: 'backend-tests'
+    waitFor: ['-']
     entrypoint: 'bash'
     args:
       - '-c'
       - |
         set -euo pipefail
         pip install --no-cache-dir -r backend/requirements.txt
-        TESTING=true DATABASE_URL="sqlite:///:memory:" SECRET_KEY="ci_test_secret_key_for_cloudbuild_gate" python -m pytest -v
+        TESTING=true CI_SKIP_NODE_SUBPROCESS=true DATABASE_URL="sqlite:///:memory:" SECRET_KEY="ci_test_secret_key_for_cloudbuild_gate" python -m pytest -v
         python backend/update_rules.py --dry-run
+        python -m alembic heads
+        python backend/scripts/setup_cloud_tasks.py --dry-run
+        python backend/scripts/alembic_prod_sync.py --dry-run
+        python backend/scripts/setup_sentry.py --dry-run
+        python backend/scripts/setup_cloud_build_trigger.py --dry-run
 
-  # 2. Build Hardened Backend Docker Image
+  # 2. Build Hardened Backend Docker Image (Artifact Registry)
   - name: 'gcr.io/cloud-builders/docker'
     id: 'build-backend'
     waitFor: ['backend-tests']
     args:
       - 'build'
       - '-t'
-      - 'gcr.io/$PROJECT_ID/mlm-backend:$SHORT_SHA'
+      - '${_AR_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/mlm-backend:$SHORT_SHA'
       - '-t'
-      - 'gcr.io/$PROJECT_ID/mlm-backend:latest'
+      - '${_AR_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/mlm-backend:latest'
       - './backend'
 
-  # 3. Push Backend Image to Container Registry
+  # 3. Push Backend Image to Artifact Registry
   - name: 'gcr.io/cloud-builders/docker'
     id: 'push-backend'
     waitFor: ['build-backend']
-    args: ['push', '--all-tags', 'gcr.io/$PROJECT_ID/mlm-backend']
+    args:
+      - 'push'
+      - '--all-tags'
+      - '${_AR_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/mlm-backend'
 
   # 4. Deploy Backend to Cloud Run
   - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
@@ -38,14 +47,11 @@ steps:
       - 'run'
       - 'deploy'
       - 'mlm-backend'
-      - '--image'
-      - 'gcr.io/$PROJECT_ID/mlm-backend:$SHORT_SHA'
-      - '--region'
-      - 'us-central1'
-      - '--platform'
-      - 'managed'
+      - '--image=${_AR_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/mlm-backend:$SHORT_SHA'
+      - '--region=${_REGION}'
+      - '--platform=managed'
       - '--allow-unauthenticated'
-      # NOTE: Environment variables like DB credentials & SENTRY_DSN should be managed in Cloud Run / Secret Manager
+      # Runtime secrets (DB_URL, SECRET_KEY, SENTRY_DSN, TASKS_SECRET, CRON_SECRET) live in Cloud Run / Secret Manager
 
   # 5. Install Frontend Dependencies
   - name: 'node:18-slim'
@@ -55,26 +61,120 @@ steps:
     args: ['ci']
     dir: 'frontend'
 
-  # 6. Build Frontend Bundle Verification
+  # 6. Verify Frontend Scrubber / Unit Checks
+  - name: 'node:18-slim'
+    id: 'frontend-verify'
+    waitFor: ['frontend-install']
+    entrypoint: npm
+    args: ['test']
+    dir: 'frontend'
+
+  # 7. Build Frontend Production Bundle
   - name: 'node:18-slim'
     id: 'frontend-build'
-    waitFor: ['frontend-install']
+    waitFor: ['frontend-verify']
     entrypoint: npm
     args: ['run', 'build']
     dir: 'frontend'
     env:
-      - 'VITE_API_BASE=https://api.tuempresainternacional.com'
+      - 'VITE_API_BASE=${_VITE_API_BASE}'
       - 'VITE_SENTRY_DSN=${_VITE_SENTRY_DSN}'
       - 'VITE_SENTRY_ENVIRONMENT=${_VITE_SENTRY_ENVIRONMENT}'
       - 'VITE_SENTRY_RELEASE=tei-frontend-${SHORT_SHA}'
       - 'VITE_SENTRY_TRACES_SAMPLE_RATE=${_VITE_SENTRY_TRACES_SAMPLE_RATE}'
       - 'NODE_OPTIONS=--max-old-space-size=3072'
 
+  # 8. Build Frontend Nginx Container Image
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-frontend-image'
+    waitFor: ['backend-tests', 'frontend-build']
+    args:
+      - 'build'
+      - '--build-arg'
+      - 'VITE_API_BASE=${_VITE_API_BASE}'
+      - '--build-arg'
+      - 'VITE_SENTRY_DSN=${_VITE_SENTRY_DSN}'
+      - '--build-arg'
+      - 'VITE_SENTRY_ENVIRONMENT=${_VITE_SENTRY_ENVIRONMENT}'
+      - '--build-arg'
+      - 'VITE_SENTRY_RELEASE=tei-frontend-${SHORT_SHA}'
+      - '--build-arg'
+      - 'VITE_SENTRY_TRACES_SAMPLE_RATE=${_VITE_SENTRY_TRACES_SAMPLE_RATE}'
+      - '-t'
+      - '${_AR_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/tei-frontend-us:$SHORT_SHA'
+      - '-t'
+      - '${_AR_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/tei-frontend-us:latest'
+      - './frontend'
+
+  # 9. Push Frontend Image to Artifact Registry
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'push-frontend-image'
+    waitFor: ['build-frontend-image']
+    args:
+      - 'push'
+      - '--all-tags'
+      - '${_AR_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/tei-frontend-us'
+
+  # 10. Deploy Frontend to Cloud Run
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    id: 'deploy-frontend-cloudrun'
+    waitFor: ['push-frontend-image', 'deploy-backend']
+    entrypoint: gcloud
+    args:
+      - 'run'
+      - 'deploy'
+      - 'tei-frontend-us'
+      - '--image=${_AR_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/tei-frontend-us:$SHORT_SHA'
+      - '--region=${_REGION}'
+      - '--platform=managed'
+      - '--allow-unauthenticated'
+      - '--port=8080'
+
+  # 11. Sync Frontend Static Bundle to GCS Bucket with Cache-Control Headers
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    id: 'deploy-frontend-gcs'
+    waitFor: ['deploy-frontend-cloudrun']
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        set -euo pipefail
+        gcloud storage rsync --recursive --delete-unmatched-destination-objects frontend/dist "gs://${_FRONTEND_BUCKET}"
+        gcloud storage objects update "gs://${_FRONTEND_BUCKET}/index.html" --cache-control="no-cache, no-store, must-revalidate"
+        if [ -f "frontend/dist/sw.js" ]; then
+          gcloud storage objects update "gs://${_FRONTEND_BUCKET}/sw.js" --cache-control="no-cache, no-store, must-revalidate"
+        fi
+        gcloud storage objects update "gs://${_FRONTEND_BUCKET}/assets/**" --cache-control="public, max-age=31536000, immutable"
+
+  # 12. Post-Deploy Live Smoke Check
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    id: 'smoke-check'
+    waitFor: ['deploy-backend', 'deploy-frontend-cloudrun']
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        set -euo pipefail
+        curl -fsS --max-time 20 "${_VITE_API_BASE}/healthz"
+        curl -fsS --max-time 20 "https://tuempresainternacional.com/" >/dev/null
+
 substitutions:
+  _REGION: 'us-central1'
+  _AR_REGION: 'us-central1'
+  _AR_REPO: 'cloud-run-source-deploy'
+  _FRONTEND_BUCKET: 'tuempresainternacional-frontend'
+  _VITE_API_BASE: 'https://api.tuempresainternacional.com'
   _VITE_SENTRY_DSN: ''
   _VITE_SENTRY_ENVIRONMENT: 'production'
   _VITE_SENTRY_TRACES_SAMPLE_RATE: '0.1'
 
+options:
+  logging: CLOUD_LOGGING_ONLY
+
+timeout: '1800s'
+
 images:
-  - 'gcr.io/$PROJECT_ID/mlm-backend:$SHORT_SHA'
-  - 'gcr.io/$PROJECT_ID/mlm-backend:latest'
+  - '${_AR_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/mlm-backend:$SHORT_SHA'
+  - '${_AR_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/mlm-backend:latest'
+  - '${_AR_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/tei-frontend-us:$SHORT_SHA'
+  - '${_AR_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/tei-frontend-us:latest'

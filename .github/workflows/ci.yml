@@ -6,85 +6,74 @@ on:
   pull_request:
     branches: [ main, master ]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  backend-tests:
-    name: Backend tests (pytest)
+  backend-ci:
+    name: Backend tests and infra gates
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:14
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: tei_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres" --health-interval 10s --health-timeout 5s --health-retries 5
     steps:
       - uses: actions/checkout@v4
 
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.10'
+          cache: 'pip'
+          cache-dependency-path: backend/requirements.txt
 
-      - name: Cache pip
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-${{ hashFiles('**/backend/requirements.txt') }}
-          restore-keys: |
-            ${{ runner.os }}-pip-
-
-      - name: Install backend requirements
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r backend/requirements.txt
-
-      - name: Wait for Postgres
-        run: |
-          sudo apt-get update -y
-          sudo apt-get install -y postgresql-client
-          until pg_isready -h localhost -p 5432 -U postgres; do echo "Waiting for Postgres..."; sleep 1; done
-
-      - name: Create DB schema
-        env:
-          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/tei_test
-        run: |
-          python -c "from backend.database.connection import engine, Base; Base.metadata.create_all(bind=engine)"
-
-      - name: Run backend tests
-        working-directory: backend
-        run: |
-          pytest -q
-
-  frontend-tests:
-    name: Frontend tests (node)
-    runs-on: ubuntu-latest
-    needs: backend-tests
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Node.js
+      - name: Set up Node.js for frontend scrub test
         uses: actions/setup-node@v4
         with:
           node-version: '18'
 
-      - name: Cache node modules
-        uses: actions/cache@v4
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+
+      - name: Run full pytest suite and deployment gates
+        env:
+          TESTING: 'true'
+          DATABASE_URL: 'sqlite:///:memory:'
+          SECRET_KEY: 'ci_test_secret_key_for_github_actions_gate'
+        run: |
+          python -m pytest -v
+          python backend/update_rules.py --dry-run
+          heads_count=$(python -m alembic heads | wc -l)
+          echo "Alembic heads count: $heads_count"
+          test "$heads_count" -eq 1
+          python backend/scripts/setup_cloud_tasks.py --dry-run
+          python backend/scripts/alembic_prod_sync.py --dry-run
+          python backend/scripts/setup_sentry.py --dry-run
+          python backend/scripts/setup_cloud_build_trigger.py --dry-run
+
+  frontend-ci:
+    name: Frontend unit tests and production build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
         with:
-          path: frontend/node_modules
-          key: ${{ runner.os }}-node-${{ hashFiles('**/frontend/package-lock.json') }}
-          restore-keys: |
-            ${{ runner.os }}-node-
+          node-version: '18'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
 
       - name: Install frontend dependencies
         working-directory: frontend
-        run: |
-          npm ci
+        run: npm ci
 
-      - name: Run frontend tests
+      - name: Run frontend unit tests
         working-directory: frontend
-        run: |
-          npm test --silent
+        run: npm test
+
+      - name: Build frontend bundle
+        working-directory: frontend
+        env:
+          VITE_API_BASE: 'https://api.tuempresainternacional.com'
+          NODE_OPTIONS: '--max-old-space-size=3072'
+        run: npm run build
