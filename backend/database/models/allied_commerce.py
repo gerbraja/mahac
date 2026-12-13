@@ -1,6 +1,7 @@
 from sqlalchemy import Column, Integer, String, Float, DateTime, Text
 from datetime import datetime
 from ..connection import Base
+from backend.utils.timezone import utc_now
 
 class AlliedCommerce(Base):
     __tablename__ = "allied_commerces"
@@ -20,4 +21,4 @@ class AlliedCommerce(Base):
     latitude = Column(Float, nullable=True)
     longitude = Column(Float, nullable=True)
 
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now)

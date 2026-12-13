@@ -12,6 +12,7 @@ from datetime import datetime
 from sqlalchemy.orm import Session
 from pathlib import Path
 from ..database.models.subscription import Subscription
+from backend.utils.timezone import utc_now
 
 
 MIGRATIONS_DIR = Path(__file__).resolve().parents[1] / ".." / "alembic" / "versions"
@@ -39,15 +40,16 @@ def _write_membership_migration():
     Si el directorio de migrations no existe, lo crea.
     """
     MIGRATIONS_DIR.mkdir(parents=True, exist_ok=True)
-    ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+    ts = utc_now().strftime("%Y%m%d_%H%M%S")
+    rev_id = ts.replace("_", "")
     fname = f"{ts}_create_membership_seq_and_indexes.py"
     path = MIGRATIONS_DIR / fname
-    content = f""""""# Auto-generated migration to create membership number sequence and unique indexes
+    content = f"""# Auto-generated migration to create membership number sequence and unique indexes
 from alembic import op
 import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
-revision = '{ts.replace('_','')}'
+revision = '{rev_id}'
 down_revision = None
 branch_labels = None
 depends_on = None
@@ -87,7 +89,7 @@ def downgrade():
         op.execute('DROP SEQUENCE IF EXISTS membership_number_seq;')
     except Exception:
         pass
-""""""
+"""
     path.write_text(content, encoding="utf-8")
     return str(path)
 
@@ -105,7 +107,7 @@ def activate_subscription(db: Session, subscription_id: int):
         return None
 
     sub.status = "active"
-    sub.activated_at = datetime.utcnow()
+    sub.activated_at = utc_now()
     db.add(sub)
     db.commit()
     db.refresh(sub)

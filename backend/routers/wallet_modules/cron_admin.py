@@ -11,6 +11,7 @@ from backend.routers.wallet_modules.common import (
     execute_user_release_to_vault,
 )
 from backend.utils.timezone import now_bogota
+from backend.utils.timezone import utc_now
 
 router = APIRouter()
 
@@ -64,7 +65,7 @@ def cron_process_releases(db: Session = Depends(get_db), _auth: bool = Depends(_
 
 @router.post("/cron/cleanup-history")
 def cleanup_transaction_history(db: Session = Depends(get_db), _auth: bool = Depends(_verify_cron_or_admin)):
-    cutoff_date = datetime.datetime.utcnow() - datetime.timedelta(days=365)
+    cutoff_date = utc_now() - datetime.timedelta(days=365)
 
     deleted_count = db.query(WalletTransfer).filter(WalletTransfer.created_at < cutoff_date).delete()
     db.commit()

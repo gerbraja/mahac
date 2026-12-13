@@ -2,6 +2,7 @@ from sqlalchemy import Column, Integer, String, Float, Boolean, DateTime
 from datetime import datetime
 from ..connection import Base
 from sqlalchemy.orm import relationship
+from backend.utils.timezone import utc_now
 
 class Supplier(Base):
     __tablename__ = "suppliers"
@@ -24,7 +25,7 @@ class Supplier(Base):
     # Portal Autónomo de Proveedores
     inventory_token = Column(String(255), unique=True, nullable=True, index=True) # Magic Link Token
     
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now)
     
     # Relationship with Products
     products = relationship("Product", back_populates="supplier")

@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from backend.database.connection import get_db
 from backend.database.models.allied_commerce import AlliedCommerce
 from backend.utils.auth import get_current_user, require_admin
+from backend.utils.pydantic_compat import OrmBaseModel
 
 router = APIRouter(
     prefix="/allied-commerce",
@@ -31,14 +32,11 @@ class AlliedCommerceBase(BaseModel):
 class AlliedCommerceCreate(AlliedCommerceBase):
     pass
 
-class AlliedCommerceResponse(AlliedCommerceBase):
+class AlliedCommerceResponse(AlliedCommerceBase, OrmBaseModel):
     id: int
     latitude: Optional[float]
     longitude: Optional[float]
     distance_km: Optional[float] = None
-    
-    class Config:
-        orm_mode = True
 
 # Helper functions
 def get_coordinates_from_address(address: str, city: Optional[str] = None, country: Optional[str] = "Colombia"):

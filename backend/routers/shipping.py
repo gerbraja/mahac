@@ -6,6 +6,7 @@ from backend.database.connection import get_db
 from backend.database.models.product import Product
 from backend.services.exchange_rate_service import ExchangeRateService
 from backend.services.shipping_service import calcular_flete_interrapidisimo
+from backend.utils.pydantic_compat import list_field
 
 router = APIRouter()
 
@@ -16,7 +17,7 @@ class CartItem(BaseModel):
 class ShippingRequest(BaseModel):
     divipola_destino: str
     shipping_method: str = "delivery"  # delivery, pickup
-    items: List[CartItem] = Field(..., min_items=1, max_items=100)
+    items: List[CartItem] = list_field(..., min_items=1, max_items=100)
 
 class ShippingResponse(BaseModel):
     zona: str

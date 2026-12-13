@@ -2,6 +2,8 @@ from pydantic import BaseModel, Field
 from typing import List, Optional, Any
 from datetime import datetime
 
+from backend.utils.pydantic_compat import OrmBaseModel, list_field
+
 
 class OrderItemCreate(BaseModel):
     product_id: int
@@ -15,7 +17,7 @@ class GuestInfo(BaseModel):
     phone: Optional[str]
 
 
-class UserSummary(BaseModel):
+class UserSummary(OrmBaseModel):
     id: int
     name: Optional[str]
     email: Optional[str]
@@ -26,12 +28,9 @@ class UserSummary(BaseModel):
     province: Optional[str]
     document_id: Optional[str]
 
-    class Config:
-        orm_mode = True
-
 
 class OrderCreate(BaseModel):
-    items: List[OrderItemCreate] = Field(..., min_items=1, max_items=100)
+    items: List[OrderItemCreate] = list_field(..., min_items=1, max_items=100)
     shipping_address: Optional[str] = None
     guest_info: Optional[GuestInfo] = None
     shipping_type: Optional[str] = "delivery" # delivery, pickup, activation
@@ -43,7 +42,7 @@ class OrderCreate(BaseModel):
     divipola_destino: Optional[str] = None
 
 
-class OrderItemOut(BaseModel):
+class OrderItemOut(OrmBaseModel):
     id: int
     product_id: int
     product_name: str
@@ -53,11 +52,8 @@ class OrderItemOut(BaseModel):
     subtotal_pv: float
     selected_options: Optional[str] = None
 
-    class Config:
-        orm_mode = True
 
-
-class OrderOut(BaseModel):
+class OrderOut(OrmBaseModel):
     id: int
     user_id: Optional[int]
     user: Optional[UserSummary] = None
@@ -76,9 +72,6 @@ class OrderOut(BaseModel):
     shipped_at: Optional[datetime]
     completed_at: Optional[datetime]
     items: List[OrderItemOut]
-
-    class Config:
-        orm_mode = True
 
 
 class OrderStatusUpdate(BaseModel):

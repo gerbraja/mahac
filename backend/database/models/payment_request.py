@@ -3,6 +3,7 @@ from sqlalchemy.orm import relationship
 from datetime import datetime
 from backend.database.connection import Base
 from backend.utils.money import MoneyNumeric
+from backend.utils.timezone import utc_now
 
 class PaymentRequest(Base):
     __tablename__ = "payment_requests"
@@ -17,8 +18,8 @@ class PaymentRequest(Base):
     # pending, approved, rejected, expired
     status = Column(String(50), default="pending", index=True)
     
-    created_at = Column(DateTime, default=datetime.utcnow, index=True)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now, index=True)
+    updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
 
     # Relationships
     merchant = relationship("User", foreign_keys=[merchant_id])

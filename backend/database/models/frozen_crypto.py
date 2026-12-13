@@ -7,6 +7,7 @@ from sqlalchemy import Column, Integer, Float, ForeignKey, String, DateTime, Boo
 from sqlalchemy.sql import text
 from backend.database.connection import Base
 from datetime import datetime, timedelta
+from backend.utils.timezone import utc_now
 
 
 class FrozenCrypto(Base):
@@ -49,7 +50,7 @@ class FrozenCrypto(Base):
         super().__init__(**kwargs)
         # Auto-calculate freeze_until (210 days from earned_date)
         if not self.freeze_until:
-            self.freeze_until = datetime.utcnow() + timedelta(days=210)
+            self.freeze_until = utc_now() + timedelta(days=210)
         # Auto-calculate token count
         if self.crypto_amount and not self.token_count:
             self.token_count = self.crypto_amount / 100.0
@@ -59,7 +60,7 @@ class FrozenCrypto(Base):
         """Calculate days remaining until crypto is unfrozen"""
         if self.is_available:
             return 0
-        delta = self.freeze_until - datetime.utcnow()
+        delta = self.freeze_until - utc_now()
         return max(0, delta.days)
     
     @property
@@ -67,5 +68,5 @@ class FrozenCrypto(Base):
         """Calculate hours remaining until crypto is unfrozen"""
         if self.is_available:
             return 0
-        delta = self.freeze_until - datetime.utcnow()
+        delta = self.freeze_until - utc_now()
         return max(0, int(delta.total_seconds() / 3600))

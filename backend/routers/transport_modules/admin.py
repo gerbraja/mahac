@@ -7,6 +7,7 @@ from backend.database.models.user import User
 from backend.database.models.transport import Vehicle, Trip, VehicleStatus, TripStatus, DriverLegalAudit
 from backend.schemas.transport import VehicleAuditUpdate
 from backend.utils.auth import get_current_user_object as get_current_user, require_admin
+from backend.utils.timezone import utc_now
 
 router = APIRouter()
 
@@ -138,7 +139,7 @@ def approve_vehicle(vehicle_id: int, action: str, db: Session = Depends(get_db),
         raise HTTPException(status_code=400, detail="Invalid action")
         
     vehicle.verified_by_user_id = current_user.id
-    vehicle.verified_at = datetime.utcnow()
+    vehicle.verified_at = utc_now()
     db.commit()
     return {"message": f"Vehículo {action} con éxito", "status": vehicle.status}
 
@@ -166,7 +167,7 @@ def save_vehicle_audit(
         vehicle.verifier_notes = payload.verifier_notes
 
     vehicle.verified_by_user_id = current_user.id
-    vehicle.verified_at = datetime.utcnow()
+    vehicle.verified_at = utc_now()
 
     if payload.action == "approve":
         vehicle.status = VehicleStatus.APPROVED

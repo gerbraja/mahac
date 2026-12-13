@@ -2,6 +2,7 @@ from sqlalchemy import Column, Integer, String, Boolean, DateTime, ForeignKey, f
 from sqlalchemy.orm import relationship
 from datetime import datetime
 from backend.database.connection import Base
+from backend.utils.timezone import utc_now
 
 class BinaryMillionaireMember(Base):
     __tablename__ = "binary_millionaire_members"
@@ -20,7 +21,7 @@ class BinaryMillionaireMember(Base):
     is_active = Column(Boolean, default=True) # Millionaire plan usually requires purchase to enter
     
     # Dates
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now)
 
     # Relationships
     upline = relationship("BinaryMillionaireMember", remote_side=[id], backref="downlines")

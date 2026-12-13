@@ -1,6 +1,7 @@
 from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, Text
 from datetime import datetime
 from backend.database.connection import Base
+from backend.utils.timezone import utc_now
 
 
 class MonthlyFiscalClosing(Base):
@@ -57,5 +58,5 @@ class MonthlyFiscalClosing(Base):
     siigo_pdf_url = Column(String(500), nullable=True)
     error_message = Column(Text, nullable=True)
 
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now)
+    updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)

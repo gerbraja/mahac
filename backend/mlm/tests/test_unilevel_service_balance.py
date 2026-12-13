@@ -6,6 +6,7 @@ from sqlalchemy.orm import sessionmaker
 from backend.database.models.unilevel import UnilevelMember, UnilevelCommission
 from backend.database.models.user import User
 from backend.mlm.services.unilevel_service import calculate_unilevel_commissions
+from backend.utils.timezone import utc_now
 
 
 @pytest.fixture
@@ -27,7 +28,7 @@ def session():
 def test_unilevel_commissions_updates_balances(session):
     # Crear la jerarquía de 3 niveles: Sponsor2 (id=1) -> Sponsor1 (id=2) -> Seller (id=3)
     # Sponsor2 cobrará como Nivel 2 (2%). Sponsor1 cobrará como Nivel 1 (0%).
-    future_date = datetime.utcnow() + timedelta(days=30)
+    future_date = utc_now() + timedelta(days=30)
     sponsor2 = User(id=1, name='Sponsor2', email='sponsor2@example.com', active_until=future_date)
     sponsor1 = User(id=2, name='Sponsor1', email='sponsor1@example.com', active_until=future_date)
     seller = User(id=3, name='Seller', email='seller@example.com')

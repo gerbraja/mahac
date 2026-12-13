@@ -33,6 +33,7 @@ from backend.services.siigo_service import SiigoAPIError
 from backend.utils.auth import ALGORITHM, SECRET_KEY
 from backend.utils.logging_config import request_id_ctx
 from backend.utils.rate_limit import reset_rate_limiter
+from backend.utils.timezone import utc_now
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -70,7 +71,7 @@ def _auth_header(user: User) -> dict:
             "user_id": user.id,
             "sub": user.username,
             "tv": int(getattr(user, "token_version", 1) or 1),
-            "exp": datetime.utcnow() + timedelta(minutes=30),
+            "exp": utc_now() + timedelta(minutes=30),
         },
         SECRET_KEY,
         algorithm=ALGORITHM,
@@ -346,7 +347,7 @@ def test_send_email_worker_and_no_reset_token_in_payload(isolated_db, monkeypatc
     monkeypatch.setenv("MAILGUN_DOMAIN", "mg.example.com")
     user = _make_user(isolated_db, username="mailusr", email="mailusr@example.com")
     user.reset_token = "LIVE_SECRET_RESET_TOKEN_XYZ"
-    user.reset_token_expires = datetime.utcnow() + timedelta(hours=1)
+    user.reset_token_expires = utc_now() + timedelta(hours=1)
     isolated_db.commit()
 
     headers = {"X-Tasks-Secret": "worker_secret_email"}

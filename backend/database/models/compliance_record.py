@@ -3,6 +3,7 @@ from sqlalchemy import Column, Integer, String, Boolean, Text, ForeignKey, DateT
 from sqlalchemy.orm import relationship, deferred
 from ..connection import Base
 from datetime import datetime
+from backend.utils.timezone import utc_now
 
 class ComplianceRecord(Base):
     __tablename__ = "compliance_records"
@@ -79,8 +80,8 @@ class ComplianceRecord(Base):
     reteica_rate = Column(Float, default=0.0)
     tax_regime = Column(String(100), nullable=True) # e.g. "Régimen Simple (RST)" o "Régimen Común"
     
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now)
+    updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
 
     # Binary Storage for uploaded documents
     rut_file_bytes = deferred(Column(LargeBinary, nullable=True))

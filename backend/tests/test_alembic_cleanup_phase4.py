@@ -21,6 +21,7 @@ from backend.database.connection import Base, get_db
 from backend.database.models.user import User
 from backend.main import app
 from backend.utils.auth import ALGORITHM, SECRET_KEY
+from backend.utils.timezone import utc_now
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_DIR = REPO_ROOT / "backend"
@@ -46,7 +47,7 @@ def _superadmin_headers(db) -> dict:
             "user_id": admin.id,
             "sub": admin.username,
             "tv": int(getattr(admin, "token_version", 1) or 1),
-            "exp": datetime.utcnow() + timedelta(minutes=30),
+            "exp": utc_now() + timedelta(minutes=30),
         },
         SECRET_KEY,
         algorithm=ALGORITHM,

@@ -4,6 +4,7 @@ from datetime import datetime
 import enum
 from ..connection import Base
 from backend.utils.money import MoneyNumeric
+from backend.utils.timezone import utc_now
 
 
 class MerchantOrderStatus(str, enum.Enum):
@@ -49,8 +50,8 @@ class MerchantOrder(Base):
     release_at = Column(DateTime, nullable=True) # Cuándo debe liberarse (24h o 72h)
     
     # Fechas
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now)
+    updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
 
     # Relaciones
     user = relationship("User", backref="merchant_orders")

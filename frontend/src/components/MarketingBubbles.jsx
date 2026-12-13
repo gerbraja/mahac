@@ -5,7 +5,7 @@ const MarketingBubbles = () => {
     const [currentBubble, setCurrentBubble] = useState(null);
     const queueRef = useRef([]);
     const [ws, setWs] = useState(null);
-    const apiBase = import.meta.env.VITE_API_BASE || 'https://mlm-backend-s52yictoyq-rj.a.run.app';
+    const apiBase = import.meta.env.VITE_API_BASE || 'https://api.tuempresainternacional.com';
 
 
     // Fetch initial list

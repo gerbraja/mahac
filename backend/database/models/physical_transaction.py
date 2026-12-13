@@ -2,6 +2,7 @@ from sqlalchemy import Column, Integer, Float, String, DateTime, ForeignKey
 from sqlalchemy.orm import relationship
 from datetime import datetime
 from ..connection import Base
+from backend.utils.timezone import utc_now
 
 class PhysicalTransaction(Base):
     __tablename__ = "physical_transactions"
@@ -17,7 +18,7 @@ class PhysicalTransaction(Base):
     
     status = Column(String(50), default="pending_merchant_payment") # pending_merchant_payment -> paid_by_merchant
     
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now)
     paid_at = Column(DateTime, nullable=True) # When the merchant paid TEI
     
     # Relationships

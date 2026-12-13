@@ -3,6 +3,7 @@ from sqlalchemy import Column, DateTime, ForeignKey, Integer, String
 
 from backend.database.connection import Base
 from backend.utils.money import MoneyNumeric
+from backend.utils.timezone import utc_now
 
 
 class WalletHistory(Base):
@@ -14,4 +15,4 @@ class WalletHistory(Base):
     transaction_type = Column(String(50), nullable=False)
     description = Column(String(500), nullable=True)
     reference_id = Column(String(100), nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+    created_at = Column(DateTime, default=utc_now, index=True)

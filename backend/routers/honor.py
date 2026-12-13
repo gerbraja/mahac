@@ -6,6 +6,7 @@ from backend.database.models.user import User
 from backend.utils.auth import get_current_user
 from datetime import datetime
 from pydantic import BaseModel
+from backend.utils.timezone import utc_now
 
 router = APIRouter(prefix="/api/honor", tags=["Honor Ranks"])
 
@@ -40,7 +41,7 @@ def check_user_honor(db: Session = Depends(get_db), user: User = Depends(get_cur
         if valid_earnings >= rank.commission_required:
             existing = db.query(UserHonor).filter_by(user_id=user.id, rank_id=rank.id).first()
             if not existing:
-                new_honor = UserHonor(user_id=user.id, rank_id=rank.id, achieved_at=datetime.utcnow(), reward_granted=True)
+                new_honor = UserHonor(user_id=user.id, rank_id=rank.id, achieved_at=utc_now(), reward_granted=True)
                 db.add(new_honor)
                 achieved.append(rank.name)
                 db.commit()

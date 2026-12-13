@@ -1,6 +1,8 @@
 from pydantic import BaseModel
 from typing import List, Optional
 
+from backend.utils.pydantic_compat import OrmBaseModel
+
 
 class SubcategoryBase(BaseModel):
     name: str
@@ -10,11 +12,8 @@ class SubcategoryCreate(SubcategoryBase):
     pass
 
 
-class Subcategory(SubcategoryBase):
+class Subcategory(SubcategoryBase, OrmBaseModel):
     id: int
-
-    class Config:
-        orm_mode = True
 
 
 class CategoryBase(BaseModel):
@@ -27,9 +26,6 @@ class CategoryCreate(CategoryBase):
     subcategories: List[SubcategoryCreate] = []
 
 
-class Category(CategoryBase):
+class Category(CategoryBase, OrmBaseModel):
     id: int
     subcategories: List[Subcategory] = []
-
-    class Config:
-        orm_mode = True

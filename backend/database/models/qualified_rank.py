@@ -2,6 +2,7 @@ from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, Boo
 from sqlalchemy.orm import relationship
 from datetime import datetime
 from ..connection import Base
+from backend.utils.timezone import utc_now
 
 class QualifiedRank(Base):
     __tablename__ = "qualified_ranks"
@@ -13,7 +14,7 @@ class QualifiedRank(Base):
     monthly_limit = Column(Integer, nullable=True)
     semester_limit = Column(Integer, nullable=True)
     yearly_limit = Column(Integer, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now)
 
 class UserQualifiedRank(Base):
     __tablename__ = "user_qualified_ranks"
@@ -21,7 +22,7 @@ class UserQualifiedRank(Base):
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), index=True)
     rank_id = Column(Integer, ForeignKey("qualified_ranks.id"), index=True)
-    achieved_at = Column(DateTime, default=datetime.utcnow)
+    achieved_at = Column(DateTime, default=utc_now)
     reward_granted = Column(Boolean, default=False)
 
     rank = relationship("QualifiedRank")

@@ -21,6 +21,7 @@ from backend.mlm.services.payment_service import process_successful_payment
 from backend.routers.admin_modules.deps import get_current_admin_user, get_superadmin_user
 from backend.services.wallet_ledger_service import WalletLedgerService
 from backend.utils.money import ZERO, to_decimal
+from backend.utils.timezone import utc_now
 
 router = APIRouter()
 
@@ -281,7 +282,7 @@ def update_sponsorship_commission_status(
     commission.status = status
     if status == 'paid':
         from datetime import datetime
-        commission.paid_at = datetime.utcnow()
+        commission.paid_at = utc_now()
     
     db.commit()
     
@@ -448,7 +449,7 @@ def apply_manual_bonus(
             package_amount=0.0,  # Not an actual package sale
             commission_amount=float(bonus_dec),
             status="manual_correction",
-            paid_at=datetime.utcnow(),
+            paid_at=utc_now(),
         )
         db.add(comm)
         db.flush()
@@ -600,7 +601,7 @@ def batch_approve_withdrawals(
         raise HTTPException(status_code=400, detail="No withdrawal IDs provided")
     
     updated_count = 0
-    now = datetime.utcnow()
+    now = utc_now()
     for req_id in request_ids:
         req = db.query(WithdrawalRequest).filter(WithdrawalRequest.id == req_id, WithdrawalRequest.status == 'pending').first()
         if req:
@@ -631,7 +632,7 @@ def approve_withdrawal(
         
     try:
         req.status = 'paid'
-        req.processed_at = datetime.utcnow()
+        req.processed_at = utc_now()
         db.commit()
         return {"message": "Withdrawal marked as PAID."}
     except Exception as e:
@@ -681,7 +682,7 @@ def reject_withdrawal(
 
         req.status = 'rejected'
         req.admin_notes = reason
-        req.processed_at = datetime.utcnow()
+        req.processed_at = utc_now()
 
         db.commit()
         return {"message": "Withdrawal rejected and funds refunded."}

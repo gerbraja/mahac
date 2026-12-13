@@ -3,6 +3,7 @@ import os
 import time
 from datetime import datetime, timedelta
 from unittest.mock import patch
+from backend.utils.timezone import utc_now
 
 os.environ["TESTING"] = "true"
 os.environ["SECRET_KEY"] = "test_secret_key_for_phase1_security_suite_123456"
@@ -140,7 +141,7 @@ def test_login_issues_short_access_token_and_httponly_refresh_cookie(client, db)
             "user_id": user.id,
             "tv": 1,
             "type": "refresh",
-            "exp": datetime.utcnow() + timedelta(minutes=15),
+            "exp": utc_now() + timedelta(minutes=15),
         },
         SECRET_KEY,
         algorithm=ALGORITHM,
@@ -291,7 +292,7 @@ def test_change_password_reset_password_and_logout_all_devices_revoke_sessions(c
     r4 = client.post("/auth/login", json={"username": target.username, "password": "AdminReset123!"})
     tok_4 = r4.json()["access_token"]
     target.reset_token = "reset_tok_abc123"
-    target.reset_token_expires = datetime.utcnow() + timedelta(hours=1)
+    target.reset_token_expires = utc_now() + timedelta(hours=1)
     db.commit()
 
     sr_res = client.post(

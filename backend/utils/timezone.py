@@ -1,8 +1,8 @@
-"""Colombia (America/Bogota, UTC-5, no DST) timezone helpers.
+"""Colombia (America/Bogota, UTC-5, no DST) and canonical UTC timezone helpers.
 
 All financial closing, commission release, withdrawal window, and withholding tax
 cutoffs run in America/Bogota time while database DateTime columns store naive UTC
-timestamps (matching datetime.utcnow() across models and SQLite/PostgreSQL).
+timestamps generated via ``utc_now()`` across models and SQLite/PostgreSQL.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -16,6 +16,11 @@ except (ZoneInfoNotFoundError, KeyError, Exception):
     BOGOTA_TZ = timezone(timedelta(hours=-5), name="America/Bogota")
 
 UTC_TZ = timezone.utc
+
+
+def utc_now() -> datetime:
+    """Return current UTC timestamp as naive datetime (compatible with TIMESTAMP WITHOUT TIME ZONE)."""
+    return datetime.now(UTC_TZ).replace(tzinfo=None)
 
 
 def now_bogota() -> datetime:

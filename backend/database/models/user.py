@@ -3,6 +3,7 @@ from sqlalchemy.orm import relationship
 from datetime import datetime
 from ..connection import Base
 from backend.utils.money import MoneyNumeric
+from backend.utils.timezone import utc_now
 
 
 class User(Base):
@@ -101,8 +102,8 @@ class User(Base):
     rating_avg = Column(Float, default=5.0)  # Starting at 5.0 out of 7.0
     rating_count = Column(Integer, default=0)
 
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now)
+    updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
 
     def __repr__(self):
         return f"<User(id={self.id}, email={self.email})>"

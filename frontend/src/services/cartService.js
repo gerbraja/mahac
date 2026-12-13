@@ -1,5 +1,5 @@
 // Frontend cart service (simple fetch wrappers)
-const API_URL = `${import.meta.env.VITE_API_BASE || 'https://mlm-backend-s52yictoyq-rj.a.run.app'}/cart`;
+const API_URL = `${import.meta.env.VITE_API_BASE || 'https://api.tuempresainternacional.com'}/cart`;
 
 export const getCart = async (token) => {
   const res = await fetch(API_URL, {

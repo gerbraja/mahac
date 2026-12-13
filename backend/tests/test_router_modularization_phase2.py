@@ -17,6 +17,7 @@ from backend.database.connection import Base, get_db
 from backend.database.models.user import User
 from backend.main import app
 from backend.utils.auth import ALGORITHM, SECRET_KEY
+from backend.utils.timezone import utc_now
 
 EXPECTED_ADMIN_ROUTES = {
     (("POST",), "/api/admin/activate-user"),
@@ -253,7 +254,7 @@ def test_admin_reports_filtered_endpoints_accept_period_and_country():
             "sub": admin_user.username,
             "is_admin": True,
             "admin_role": "superadmin",
-            "exp": datetime.utcnow() + timedelta(minutes=30),
+            "exp": utc_now() + timedelta(minutes=30),
         },
         SECRET_KEY,
         algorithm=ALGORITHM,

@@ -14,13 +14,14 @@ from backend.database.models.operating_expense import OperatingExpense
 from backend.routers.admin_modules.deps import get_current_admin_user, _get_period_range
 from backend.services.exchange_rate_service import ExchangeRateService
 from backend.utils.timezone import bogota_datetime_to_utc_naive, now_bogota
+from backend.utils.timezone import utc_now
 
 router = APIRouter()
 
 
 @router.get("/reports/dashboard-stats-legacy")
 def get_reports_dashboard_stats_legacy(db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
-    now = datetime.utcnow()
+    now = utc_now()
     start_of_month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     start_of_last_month = start_of_month - relativedelta(months=1)
     
@@ -178,7 +179,7 @@ def get_income_vs_commissions(period: str = "30d", country: str = None, db: Sess
 
     paid_statuses = ["pagado", "paid", "shipped", "delivered", "completado", "reservado", "en_preparacion"]
     now_co = now_bogota()
-    now_utc = datetime.utcnow()
+    now_utc = utc_now()
     exchange_rate = ExchangeRateService.get_internal_rate(db)
     results = []
 
@@ -268,7 +269,7 @@ def get_network_growth(period: str = "30d", country: str = None, db: Session = D
     
     from backend.database.models.binary import BinaryCommission
 
-    now = datetime.utcnow()
+    now = utc_now()
     monthly = []
 
     for i in range(6):
@@ -1162,7 +1163,7 @@ def admin_preview_fiscal_closing(
     from backend.services.fiscal_closing_service import collect_monthly_entities
     from backend.database.models.monthly_fiscal_closing import MonthlyFiscalClosing
 
-    now = datetime.utcnow()
+    now = utc_now()
     y = year or now.year
     m = month or now.month
 
@@ -1215,7 +1216,7 @@ def admin_execute_fiscal_closing(
 ):
     from backend.services.fiscal_closing_service import execute_monthly_fiscal_closing
 
-    now = datetime.utcnow()
+    now = utc_now()
     y = payload.year or now.year
     m = payload.month or now.month
     return execute_monthly_fiscal_closing(db, y, m, emit_siigo=payload.emit_siigo)

@@ -2,6 +2,7 @@ from datetime import datetime
 from sqlalchemy import Column, DateTime, Integer, String, Text
 
 from backend.database.connection import Base
+from backend.utils.timezone import utc_now
 
 
 class AsyncTaskJob(Base):
@@ -21,8 +22,8 @@ class AsyncTaskJob(Base):
     last_error = Column(Text, nullable=True)
     cloud_task_name = Column(String(300), nullable=True)
     request_id = Column(String(64), nullable=True)
-    created_at = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)
+    created_at = Column(DateTime, nullable=False, default=utc_now, index=True)
     updated_at = Column(
-        DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow
+        DateTime, nullable=False, default=utc_now, onupdate=utc_now
     )
     completed_at = Column(DateTime, nullable=True)

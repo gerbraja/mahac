@@ -1,5 +1,5 @@
 import axios from "axios";
-const BASE = import.meta.env.VITE_API_BASE || 'https://mlm-backend-s52yictoyq-rj.a.run.app';
+const BASE = import.meta.env.VITE_API_BASE || 'https://api.tuempresainternacional.com';
 
 export async function getMyOrders(token) {
   const res = await axios.get(`${BASE}/api/orders/my`, { headers: { Authorization: `Bearer ${token}` } });

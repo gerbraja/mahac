@@ -184,7 +184,12 @@ def process_activation(db: Session, user_id: int, package_amount: float, pv: int
                 'country': getattr(user, 'country', None) if hasattr(user, 'country') else None,
             }
         }
-        asyncio.create_task(manager.broadcast(payload))
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None:
+            loop.create_task(manager.broadcast(payload))
     except Exception:
         # don't fail activation if notification broadcast fails
         pass

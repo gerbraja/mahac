@@ -9,6 +9,7 @@ from backend.mlm.schemas.plan import MatrixPlan, MatrixLevel, OneTimeBonus
 from backend.database.models.matrix import MatrixMember, MatrixCommission
 from backend.database.models.user import User
 from backend.database.models.unilevel import UnilevelMember
+from backend.utils.timezone import utc_now
 
 class MatrixService:
     """Service implementing core operations for a forced matrix plan with DB persistence.
@@ -95,7 +96,7 @@ class MatrixService:
 
     def buy_matrix(self, db: Session, user_id: int, matrix_id: int, timestamp: Optional[datetime] = None, is_reentry: bool = False) -> Dict[str, Any]:
         """Process a purchase of a matrix level."""
-        ts = timestamp or datetime.utcnow()
+        ts = timestamp or utc_now()
         level_config = self._find_level(matrix_id)
         if level_config is None:
             return {"ok": False, "message": "matrix_not_found"}
@@ -210,7 +211,7 @@ class MatrixService:
                 if rank_config:
                     # CHECK LIMITS
                     # Count how many times this user has cycled this matrix in the current period
-                    now = datetime.utcnow()
+                    now = utc_now()
                     
                     # Determine period (Month or Year)
                     # For simplicity, we'll check monthly limit if set, else yearly.
@@ -321,7 +322,7 @@ class MatrixService:
                     # 4. Update User Balance (Cash) Only if Active
                     user = db.query(User).filter(User.id == user_id).with_for_update().first()
                     is_active_account = False
-                    if user and user.active_until and user.active_until >= datetime.utcnow():
+                    if user and user.active_until and user.active_until >= utc_now():
                         is_active_account = True
                         
                     if user and cash_reward > 0:

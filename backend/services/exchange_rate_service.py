@@ -6,6 +6,7 @@ from typing import Any, Dict, Optional
 from sqlalchemy.orm import Session
 
 from backend.database.models.exchange_rate import ExchangeRateConfig
+from backend.utils.timezone import utc_now
 
 INTERNAL_RATE_KEY = "internal_tei_cop"
 MARKET_TRM_KEY = "market_trm_cop"
@@ -56,7 +57,7 @@ class ExchangeRateService:
         if val <= 0:
             raise ValueError("La tasa de cambio debe ser mayor a 0")
 
-        now = datetime.utcnow()
+        now = utc_now()
         row = (
             db.query(ExchangeRateConfig)
             .filter(ExchangeRateConfig.rate_key == rate_key)

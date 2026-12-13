@@ -3,6 +3,7 @@ from sqlalchemy.orm import relationship
 from datetime import datetime
 from backend.database.connection import Base
 from backend.utils.money import MoneyNumeric
+from backend.utils.timezone import utc_now
 
 class WithdrawalRequest(Base):
     __tablename__ = "withdrawal_requests"
@@ -24,7 +25,7 @@ class WithdrawalRequest(Base):
     admin_notes = Column(Text, nullable=True)
     transaction_ref = Column(String(100), nullable=True)
 
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now)
     processed_at = Column(DateTime, nullable=True)
 
     user = relationship("User", backref="withdrawals")

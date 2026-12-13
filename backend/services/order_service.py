@@ -8,13 +8,14 @@ from backend.database.models.order_item import OrderItem
 from backend.schemas.order import OrderCreate
 from backend.services.exchange_rate_service import ExchangeRateService
 from backend.services.shipping_service import calcular_flete_interrapidisimo
+from backend.utils.timezone import utc_now
 
 MINIMUM_PURCHASE_COP = 37700.0
 
 def expire_old_reserved_orders(db: Session, max_hours: int = 24):
     """Auto-expire reserved orders older than max_hours and restore stock."""
     try:
-        cutoff = datetime.utcnow() - timedelta(hours=max_hours)
+        cutoff = utc_now() - timedelta(hours=max_hours)
         old_orders = db.query(Order).filter(
             Order.status == "reservado",
             Order.created_at <= cutoff

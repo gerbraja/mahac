@@ -1,6 +1,7 @@
 from pydantic import BaseModel
 from typing import Optional
 
+from backend.utils.pydantic_compat import OrmBaseModel
 from .product import Product as ProductSchema
 
 
@@ -15,12 +16,9 @@ class CartUpdate(BaseModel):
     quantity: int
 
 
-class CartItem(BaseModel):
+class CartItem(OrmBaseModel):
     id: int
     user_id: int
     product: ProductSchema
     quantity: int
     selected_options: Optional[str] = None
-
-    class Config:
-        orm_mode = True

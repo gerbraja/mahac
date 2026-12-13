@@ -5,6 +5,7 @@ from datetime import datetime
 from backend.database.models.binary import BinaryCommission
 from backend.database.models.binary_millionaire import BinaryMillionaireMember
 from backend.database.models.user import User
+from backend.utils.timezone import utc_now
 
 # Level Rules (Odd levels only)
 LEVEL_RULES = {
@@ -139,7 +140,7 @@ def distribute_millionaire_commissions(db: Session, member: BinaryMillionaireMem
             user = db.query(User).filter(User.id == upline.user_id).first()
             if user:
                 is_active = False
-                if user.active_until and user.active_until >= datetime.utcnow():
+                if user.active_until and user.active_until >= utc_now():
                     is_active = True
                     
                 if is_active:

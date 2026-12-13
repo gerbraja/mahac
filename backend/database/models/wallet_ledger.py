@@ -12,6 +12,7 @@ from sqlalchemy import (
 )
 from backend.database.connection import Base
 from backend.utils.money import StrictDecimalNumeric
+from backend.utils.timezone import utc_now
 
 
 class LedgerImmutabilityError(RuntimeError):
@@ -48,7 +49,7 @@ class WalletLedgerEntry(Base):
     description = Column(String(500), nullable=True)
     actor_user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
 
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    created_at = Column(DateTime, default=utc_now, nullable=False, index=True)
 
     __table_args__ = (
         UniqueConstraint("journal_id", "leg_index", name="uq_wallet_ledger_journal_leg"),

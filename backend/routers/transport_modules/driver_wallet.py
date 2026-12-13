@@ -14,6 +14,7 @@ from backend.database.models.payment_transaction import PaymentTransaction
 from backend.utils.auth import get_current_user_object as get_current_user
 from backend.routers.transport_modules.common import logger
 from backend.services.exchange_rate_service import ExchangeRateService
+from backend.utils.timezone import utc_now
 
 router = APIRouter()
 
@@ -43,7 +44,7 @@ def get_driver_wallet_info(db: Session = Depends(get_db), current_user: User = D
     available_cop = round(available_usd * EXCHANGE_RATE)
     total_earnings_usd = current_user.total_earnings or 0.0
     total_earnings_cop = round(total_earnings_usd * EXCHANGE_RATE)
-    dias_antiguedad = (datetime.utcnow() - current_user.created_at).days
+    dias_antiguedad = (utc_now() - current_user.created_at).days
     
     # Límite máximo de cupo operativo = mayor entre confianza y 70% Caja Fuerte (Tope seguro: $77.000 COP)
     limite_credito_cop = min(77000.0, max(cupo_confianza_cop, caja_70_cop))
@@ -62,7 +63,7 @@ def get_driver_wallet_info(db: Session = Depends(get_db), current_user: User = D
     overdue_fee_cop = 0.0
     days_elapsed = 0
     if active_credit:
-        now = datetime.utcnow()
+        now = utc_now()
         used_commission_cop = active_credit.used_commission_cop or 0.0
         remaining_balance_cop = max(0.0, active_credit.principal_cop - used_commission_cop)
         
@@ -321,8 +322,8 @@ def get_driver_wallet_info(db: Session = Depends(get_db), current_user: User = D
         "min_recharge_cop": min_recharge_cop,
         "is_kyc_verified": is_kyc_verified,
         "has_transaction_pin": has_transaction_pin,
-        "is_pin_locked": bool(current_user.pin_locked_until and current_user.pin_locked_until > datetime.utcnow()),
-        "pin_locked_hours": max(1, math.ceil((current_user.pin_locked_until - datetime.utcnow()).total_seconds() / 3600)) if (current_user.pin_locked_until and current_user.pin_locked_until > datetime.utcnow()) else 0,
+        "is_pin_locked": bool(current_user.pin_locked_until and current_user.pin_locked_until > utc_now()),
+        "pin_locked_hours": max(1, math.ceil((current_user.pin_locked_until - utc_now()).total_seconds() / 3600)) if (current_user.pin_locked_until and current_user.pin_locked_until > utc_now()) else 0,
         "pin_failed_attempts": current_user.pin_failed_attempts or 0,
         "verified_bank_name": verified_bank_name,
         "verified_account_type": verified_account_type,
@@ -513,7 +514,7 @@ def pay_driver_credit(
     if not active_credit:
         raise HTTPException(status_code=400, detail="No tienes ningún cupo activo pendiente de pago.")
 
-    now = datetime.utcnow()
+    now = utc_now()
     used_commission_cop = active_credit.used_commission_cop or 0.0
     days_elapsed = 0
     overdue_fee_cop = 0.0
@@ -604,12 +605,12 @@ def recharge_wallet_internal(
         DriverCredit.status == "active"
     ).with_for_update().first()
 
-    now = datetime.utcnow()
+    now = utc_now()
     total_due_cop = 0.0
     interest_cop = 0.0
     days_elapsed = 0
 
-    now = datetime.utcnow()
+    now = utc_now()
     total_due_cop = 0.0
     days_elapsed = 0
     admin_fee_cop = 450.0
@@ -806,7 +807,7 @@ def recharge_wallet(payload: RechargeRequest, db: Session = Depends(get_db), cur
     ).first()
 
     if active_credit:
-        now = datetime.utcnow()
+        now = utc_now()
         diff_sec = (now - active_credit.created_at).total_seconds()
         days_elapsed = max(1, math.ceil(diff_sec / 86400))
         admin_fee_cop = 450.0
@@ -847,7 +848,7 @@ def recharge_wallet(payload: RechargeRequest, db: Session = Depends(get_db), cur
         
     amount_in_cents = int(payload.amount_cop * 100)
     # Prefix TRRECH (Transport Recharge) to distinguish in Wompi webhook
-    reference = f"TRRECH_{user_id}_{int(datetime.utcnow().timestamp())}"
+    reference = f"TRRECH_{user_id}_{int(utc_now().timestamp())}"
     
     # Register transaction as pending
     tx = PaymentTransaction(
@@ -930,7 +931,7 @@ def withdraw_driver_wallet(
         )
 
     # 2. Validación de Bloqueo por Intentos Fallidos de Segunda Clave (Máximo 3 intentos / 24 Horas)
-    now_utc = datetime.utcnow()
+    now_utc = utc_now()
     pin_locked_until = getattr(current_user, "pin_locked_until", None)
     if pin_locked_until and pin_locked_until > now_utc:
         remaining_seconds = (pin_locked_until - now_utc).total_seconds()
@@ -1071,7 +1072,7 @@ def withdraw_driver_wallet(
         "system_fee_usd": fee_usd,
         "kyc_verified": True,
         "pin_verified": True,
-        "requested_at": datetime.utcnow().isoformat()
+        "requested_at": utc_now().isoformat()
     }
     
     withdrawal = WithdrawalRequest(
@@ -1125,7 +1126,7 @@ def cancel_driver_withdrawal(
     current_user.available_balance = (current_user.available_balance or 0.0) + refund_usd
     req.status = "cancelled"
     req.rejection_reason = "Cancelado por el conductor / Reintegro de saldo"
-    req.processed_at = datetime.utcnow()
+    req.processed_at = utc_now()
     db.commit()
 
     return {
@@ -1159,7 +1160,7 @@ def revert_unverified_withdrawal(
     current_user.available_balance = (current_user.available_balance or 0.0) + refund_usd
     pending_w.status = "cancelled"
     pending_w.rejection_reason = "Reversado por solicitud del conductor (Prueba sin Segunda Clave)"
-    pending_w.processed_at = datetime.utcnow()
+    pending_w.processed_at = utc_now()
     db.commit()
 
     return {

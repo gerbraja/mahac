@@ -12,6 +12,7 @@ from backend.database.models.binary_millionaire import BinaryMillionaireMember
 from backend.services.exchange_rate_service import DEFAULT_INTERNAL_TEI_RATE, ExchangeRateService
 from backend.services.wallet_ledger_service import LedgerLeg, WalletLedgerService
 from backend.utils.money import ZERO, to_decimal
+from backend.utils.timezone import utc_now
 
 EXCHANGE_RATE = DEFAULT_INTERNAL_TEI_RATE
 WOMPI_GATEWAY_PCT = float(os.getenv("WOMPI_FEE_PCT", "0.0265"))
@@ -245,7 +246,7 @@ def distribute_physical_commissions(
 
     # Actualizar estado de la transacción
     transaction.status = 'paid_by_merchant'
-    transaction.paid_at = datetime.utcnow()
+    transaction.paid_at = utc_now()
     db.commit()
 
 
@@ -254,7 +255,7 @@ def is_active(user: User) -> bool:
         return False
     if user.status != "active":
         return False
-    if user.active_until and user.active_until < datetime.utcnow():
+    if user.active_until and user.active_until < utc_now():
         return False
     return True
 

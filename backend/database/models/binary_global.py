@@ -3,6 +3,7 @@ from sqlalchemy.orm import relationship
 from datetime import datetime, timedelta
 from backend.database.connection import Base
 from backend.utils.money import MoneyNumeric
+from backend.utils.timezone import utc_now
 
 class BinaryGlobalMember(Base):
     __tablename__ = "binary_global_members"
@@ -21,7 +22,7 @@ class BinaryGlobalMember(Base):
     is_active = Column(Boolean, default=False) # False = Pre-registered, True = Active (Paid)
     
     # Dates
-    registered_at = Column(DateTime, default=datetime.utcnow)
+    registered_at = Column(DateTime, default=utc_now)
     activation_deadline = Column(DateTime, nullable=True) # registered_at + 120 days
     activated_at = Column(DateTime, nullable=True)
     earning_deadline = Column(DateTime, nullable=True) # registered_at + 367 days
@@ -56,7 +57,7 @@ class BinaryGlobalCommission(Base):
     member_id = Column(Integer, ForeignKey("binary_global_members.id"), nullable=False)  # Miembro que generó la comisión
     level = Column(Integer, nullable=False)  # Nivel impar (1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21)
     commission_amount = Column(MoneyNumeric(), nullable=False)  # Monto de la comisión
-    paid_at = Column(DateTime, default=datetime.utcnow)
+    paid_at = Column(DateTime, default=utc_now)
     year = Column(Integer, nullable=False)  # Año del pago (para control "una vez al año")
 
     # Evitar pagar dos veces el mismo miembro en el mismo año al mismo usuario

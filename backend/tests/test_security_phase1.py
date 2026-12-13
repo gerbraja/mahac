@@ -2,6 +2,7 @@ import os
 import time
 from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
+from backend.utils.timezone import utc_now
 
 # Must be set before importing backend modules
 os.environ["TESTING"] = "true"
@@ -75,7 +76,7 @@ def _make_token(user: User, include_exp: bool = True, minutes: int = 60) -> str:
         "admin_role": user.admin_role,
     }
     if include_exp:
-        payload["exp"] = datetime.utcnow() + timedelta(minutes=minutes)
+        payload["exp"] = utc_now() + timedelta(minutes=minutes)
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
 

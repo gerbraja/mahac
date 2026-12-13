@@ -3,6 +3,7 @@ from sqlalchemy.orm import relationship
 from datetime import datetime
 import enum
 from ..connection import Base
+from backend.utils.timezone import utc_now
 
 class MerchantStatus(str, enum.Enum):
     active = "active"
@@ -49,7 +50,7 @@ class Merchant(Base):
     
     # State
     status = Column(Enum(MerchantStatus), default=MerchantStatus.pending) # Solicitudes nuevas inician como pending
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now)
     
     # Store Ratings (7-Star System)
     rating_avg = Column(Float, default=5.0)  # Starts at 5.0 out of 7.0
@@ -92,7 +93,7 @@ class MerchantCredit(Base):
     free_days = Column(Integer, default=3)  # Plazo oportuno de 3 días (72h)
     
     status = Column(String(20), default="active")  # "active", "paid", "defaulted"
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now)
     paid_at = Column(DateTime, nullable=True)
     
     # Consumo operativo del cupo para comisiones TEI

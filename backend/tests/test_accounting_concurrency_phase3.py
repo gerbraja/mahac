@@ -1,6 +1,7 @@
 import os
 from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
+from backend.utils.timezone import utc_now
 
 os.environ["TESTING"] = "true"
 os.environ["SECRET_KEY"] = "test_secret_key_for_phase1_security_suite_123456"
@@ -89,7 +90,7 @@ def _auth_header(user: User) -> dict:
             "sub": user.username or user.email,
             "is_admin": bool(user.is_admin),
             "admin_role": user.admin_role,
-            "exp": datetime.utcnow() + timedelta(minutes=60),
+            "exp": utc_now() + timedelta(minutes=60),
         },
         SECRET_KEY,
         algorithm=ALGORITHM,
@@ -257,7 +258,7 @@ def test_p2p_transfer_and_pos_approve_require_pin_lockout_and_pos_idempotency(cl
     assert locked_try.status_code == 403
 
     # Expire lock in DB and retry with valid PIN -> succeeds
-    sender.pin_locked_until = datetime.utcnow() - timedelta(minutes=1)
+    sender.pin_locked_until = utc_now() - timedelta(minutes=1)
     db.commit()
     ok = client.post(
         "/api/wallet/transfer",
@@ -507,7 +508,7 @@ def test_finish_trip_and_merchant_escrow_cron_are_idempotent(client, db):
     db.commit()
     db.refresh(merchant)
 
-    past = datetime.utcnow() - timedelta(hours=1)
+    past = utc_now() - timedelta(hours=1)
     mo_escrow = MerchantOrder(
         user_id=buyer.id,
         merchant_id=merchant.id,

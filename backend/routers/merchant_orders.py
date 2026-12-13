@@ -18,6 +18,7 @@ from backend.utils.auth import get_current_user, get_current_user_optional
 from backend.utils.concurrency import lock_users_ordered
 from backend.utils.money import ZERO, to_decimal
 from backend.routers.merchants import get_current_merchant
+from backend.utils.timezone import utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -125,11 +126,11 @@ def rate_order(order_id: int, data: RateMerchantRequest, db: Session = Depends(g
     elif data.rating == 4:
         from datetime import timedelta
         order.status = MerchantOrderStatus.delivered_pending_release
-        order.release_at = datetime.utcnow() + timedelta(hours=72)
+        order.release_at = utc_now() + timedelta(hours=72)
     else:
         from datetime import timedelta
         order.status = MerchantOrderStatus.delivered_pending_release
-        order.release_at = datetime.utcnow() + timedelta(hours=24)
+        order.release_at = utc_now() + timedelta(hours=24)
     
     # Update average rating
     current_avg = merchant.rating_avg if merchant.rating_avg is not None else 5.0
@@ -164,7 +165,7 @@ def cron_release_escrow(
         db.query(MerchantOrder)
         .filter(
             MerchantOrder.status == MerchantOrderStatus.delivered_pending_release,
-            MerchantOrder.release_at <= datetime.utcnow(),
+            MerchantOrder.release_at <= utc_now(),
         )
         .order_by(MerchantOrder.id.asc())
         .with_for_update()

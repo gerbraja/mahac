@@ -54,8 +54,10 @@ from backend.utils.pagination import (
     build_paginated_payload,
     resolve_pagination,
 )
+from backend.utils.pydantic_compat import PopulateByNameModel, model_to_dict
 
 import os
+from backend.utils.timezone import utc_now
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/tasks", tags=["Async Cloud Tasks"])
@@ -92,12 +94,9 @@ def _verify_task_or_superadmin(
     raise HTTPException(status_code=403, detail="Not authorized to execute async task worker")
 
 
-class BaseTaskPayload(BaseModel):
+class BaseTaskPayload(PopulateByNameModel):
     job_id: Optional[int] = Field(default=None, alias="_job_id")
     task_key: Optional[str] = Field(default=None, alias="_task_key")
-
-    class Config:
-        allow_population_by_field_name = True
 
 
 class SiigoInvoiceTaskPayload(BaseTaskPayload):
@@ -193,7 +192,7 @@ def _run_tracked_task(
 
     job.status = "processing"
     job.attempts = attempt
-    job.updated_at = datetime.utcnow()
+    job.updated_at = utc_now()
     db.commit()
 
     try:
@@ -201,9 +200,9 @@ def _run_tracked_task(
         refreshed = db.query(AsyncTaskJob).filter(AsyncTaskJob.id == job_pk).first()
         if refreshed is not None:
             refreshed.status = "completed"
-            refreshed.completed_at = datetime.utcnow()
+            refreshed.completed_at = utc_now()
             refreshed.last_error = None
-            refreshed.updated_at = datetime.utcnow()
+            refreshed.updated_at = utc_now()
             db.commit()
         logger.info(
             "Cloud Task completed",
@@ -229,7 +228,7 @@ def _run_tracked_task(
         if refreshed is not None:
             refreshed.status = "dead_letter"
             refreshed.last_error = safe_err
-            refreshed.updated_at = datetime.utcnow()
+            refreshed.updated_at = utc_now()
             db.commit()
         logger.warning(
             "Cloud Task moved to dead_letter (permanent error)",
@@ -274,7 +273,7 @@ def _run_tracked_task(
             if refreshed is not None:
                 refreshed.status = "dead_letter"
                 refreshed.last_error = safe_err
-                refreshed.updated_at = datetime.utcnow()
+                refreshed.updated_at = utc_now()
                 db.commit()
             logger.error(
                 "Cloud Task exhausted max_attempts and moved to dead_letter",
@@ -315,7 +314,7 @@ def _run_tracked_task(
         if refreshed is not None:
             refreshed.status = "retry_scheduled"
             refreshed.last_error = safe_err
-            refreshed.updated_at = datetime.utcnow()
+            refreshed.updated_at = utc_now()
             db.commit()
         logger.warning(
             "Cloud Task transient failure; scheduling retry",
@@ -442,7 +441,7 @@ def _execute_send_email(db: Session, payload: Dict[str, Any]) -> Dict[str, Any]:
         if (
             not user.reset_token
             or not user.reset_token_expires
-            or user.reset_token_expires < datetime.utcnow()
+            or user.reset_token_expires < utc_now()
         ):
             return {"skipped": True, "reason": "reset_token_missing_or_expired"}
         reset_link = f"{FRONTEND_URL}/reset-password?token={user.reset_token}"
@@ -598,7 +597,7 @@ def worker_send_email(
     db: Session = Depends(get_db),
     _actor: Optional[User] = Depends(_verify_task_or_superadmin),
 ):
-    body_dict = payload.dict(exclude={"job_id", "task_key"}, exclude_none=True)
+    body_dict = model_to_dict(payload, exclude={"job_id", "task_key"}, exclude_none=True)
     task_key = payload.task_key or f"email:{payload.email_type}:{payload.user_id or payload.order_id or payload.to_email or 'adhoc'}"
     return _run_tracked_task(
         db,
@@ -743,7 +742,7 @@ def retry_async_task_job(
     job.last_error = None
     job.completed_at = None
     job.status = "queued"
-    job.updated_at = datetime.utcnow()
+    job.updated_at = utc_now()
     db.commit()
 
     handlers: Dict[str, Callable[[], Dict[str, Any]]] = {

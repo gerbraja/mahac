@@ -19,6 +19,7 @@ from backend.services.wallet_ledger_service import WalletLedgerService
 from backend.utils.concurrency import lock_users_ordered
 from backend.utils.money import ZERO, to_decimal
 from backend.utils.timezone import bogota_datetime_to_utc_naive, now_bogota
+from backend.utils.timezone import utc_now
 
 
 class ClosingAlreadyExecutedError(Exception):
@@ -71,7 +72,7 @@ def _acquire_closing_run(db: Session, closing_type: str, period: str) -> Monthly
         status="running",
         processed_count=0,
         total_distributed_usd=0.0,
-        executed_at=datetime.utcnow(),
+        executed_at=utc_now(),
     )
     db.add(run)
     try:
@@ -91,7 +92,7 @@ def process_monthly_closing(db: Session, period: Optional[str] = None):
     """
     period_str, start_dt, end_dt = _resolve_period_bounds(period)
     run = _acquire_closing_run(db, "unilevel_matching", period_str)
-    now = datetime.utcnow()
+    now = utc_now()
 
     members = db.query(UnilevelMember).all()
     pending_entries = []
@@ -206,7 +207,7 @@ def process_global_pool(db: Session, period: Optional[str] = None):
     """
     period_str, start_dt, end_dt = _resolve_period_bounds(period)
     run = _acquire_closing_run(db, "global_pool", period_str)
-    now = datetime.utcnow()
+    now = utc_now()
 
     pool = (
         db.query(GlobalPool)

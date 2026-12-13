@@ -2,6 +2,7 @@ from sqlalchemy import Column, Integer, String, ForeignKey, DateTime, UniqueCons
 from sqlalchemy.orm import relationship
 from datetime import datetime
 from ..connection import Base
+from backend.utils.timezone import utc_now
 
 class ProductReview(Base):
     __tablename__ = "product_reviews"
@@ -14,7 +15,7 @@ class ProductReview(Base):
     rating = Column(Integer, nullable=False) # 1 to 7
     comment = Column(String(500), nullable=True) # Optional text
     
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now)
 
     # Ensure a user can only rate a specific order item once
     __table_args__ = (

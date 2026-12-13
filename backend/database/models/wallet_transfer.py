@@ -3,6 +3,7 @@ from sqlalchemy.orm import relationship
 from datetime import datetime
 from backend.database.connection import Base
 from backend.utils.money import MoneyNumeric
+from backend.utils.timezone import utc_now
 
 class WalletTransfer(Base):
     __tablename__ = "wallet_transfers"
@@ -14,7 +15,7 @@ class WalletTransfer(Base):
     amount = Column(MoneyNumeric(), nullable=False)
     status = Column(String(50), default="completed")  # completed, refunded
     
-    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+    created_at = Column(DateTime, default=utc_now, index=True)
     
     # Optional metadata (e.g., if it was a POS transfer or a direct user transfer)
     transfer_type = Column(String(50), default="p2p") 

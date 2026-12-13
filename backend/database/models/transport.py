@@ -3,6 +3,7 @@ from sqlalchemy.orm import relationship
 from datetime import datetime
 import enum
 from ..connection import Base
+from backend.utils.timezone import utc_now
 
 class VehicleType(str, enum.Enum):
     MOTO = "moto"
@@ -59,8 +60,8 @@ class Vehicle(Base):
     status = Column(String(50), default=VehicleStatus.PENDING)
     is_active = Column(Boolean, default=False) # True when driver is online accepting trips
     
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now)
+    updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
 
     # Relationships
     owner = relationship("User", foreign_keys=[user_id], backref="vehicle")
@@ -96,8 +97,8 @@ class Trip(Base):
     
     status = Column(String(50), default=TripStatus.SEARCHING)
     
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now)
+    updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
     completed_at = Column(DateTime, nullable=True)
 
     # Ratings and Feedback
@@ -134,7 +135,7 @@ class DriverLegalAudit(Base):
     terms_accepted = Column(Boolean, default=False, nullable=False)     # T&C y Política de Datos
 
     # Timestamp preciso (milisegundos resolucion a nivel DB)
-    accepted_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    accepted_at = Column(DateTime, default=utc_now, nullable=False)
 
     # Relaciones
     conductor = relationship("User", foreign_keys=[conductor_id], backref="legal_audit")
@@ -174,7 +175,7 @@ class DriverCredit(Base):
     used_commission_cop = Column(Float, default=0.0) # Total debitado por comisiones de viajes en efectivo
     deadline_started_at = Column(DateTime, nullable=True) # Se activa cuando el saldo disponible del cupo queda en <= $5.000 COP
 
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now)
     paid_at = Column(DateTime, nullable=True)
     
     days_elapsed = Column(Integer, default=0)

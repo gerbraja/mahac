@@ -1,6 +1,8 @@
-from pydantic import BaseModel, Field, validator
+from pydantic import BaseModel, Field
 from typing import Optional, List
 from decimal import Decimal, InvalidOperation
+
+from backend.utils.pydantic_compat import compat_validator
 
 
 class RankUp(BaseModel):
@@ -25,7 +27,7 @@ class MatrixLevel(BaseModel):
     one_time_bonus: Optional[OneTimeBonus] = None
     period: str = "month"
 
-    @validator("amount", "reentry_amount", pre=True)
+    @compat_validator("amount", "reentry_amount", pre=True)
     def parse_decimal(cls, v):
         if isinstance(v, Decimal):
             return v
@@ -62,7 +64,7 @@ class UnilevelLevel(BaseModel):
     level: int
     percent: Decimal
 
-    @validator("percent", pre=True)
+    @compat_validator("percent", pre=True)
     def parse_percent(cls, v):
         # allow percent as float (0.01) or string
         try:

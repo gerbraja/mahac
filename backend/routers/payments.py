@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 import os
 import logging
 from typing import Optional
+from backend.utils.timezone import utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -132,7 +133,8 @@ def create_payment(payload: CreatePaymentRequest, db: Session = Depends(get_db),
     )
     db.add(tx)
     db.commit()
-    db.refresh(tx)    # --- PROVIDER INTEGRATION ---
+    db.refresh(tx)
+    # --- PROVIDER INTEGRATION ---
     provider_session = None
     if payload.provider and payload.provider.lower() == "wompi":
         # Wompi Web Checkout Redirect Integration
@@ -397,7 +399,7 @@ async def payments_webhook(request: Request, db: Session = Depends(get_db)):
                         ).with_for_update().first()
 
                         if active_credit:
-                            now = datetime.utcnow()
+                            now = utc_now()
                             diff_sec = (now - active_credit.created_at).total_seconds()
                             days_elapsed = max(1, math.ceil(diff_sec / 86400))
                             admin_fee_cop = 450.0

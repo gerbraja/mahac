@@ -2,6 +2,7 @@ from datetime import datetime
 from sqlalchemy import Column, DateTime, Float, Integer, String, UniqueConstraint
 
 from backend.database.connection import Base
+from backend.utils.timezone import utc_now
 
 
 class MonthlyClosingRun(Base):
@@ -18,4 +19,4 @@ class MonthlyClosingRun(Base):
     status = Column(String(30), nullable=False, default="completed")
     processed_count = Column(Integer, nullable=False, default=0)
     total_distributed_usd = Column(Float, nullable=False, default=0.0)
-    executed_at = Column(DateTime, default=datetime.utcnow)
+    executed_at = Column(DateTime, default=utc_now)

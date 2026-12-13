@@ -5,7 +5,7 @@ export default function RegistroNotifications() {
   const [notificaciones, setNotificaciones] = useState([]);
 
   useEffect(() => {
-    const apiBase = import.meta.env.VITE_API_BASE || 'https://mlm-backend-s52yictoyq-rj.a.run.app';
+    const apiBase = import.meta.env.VITE_API_BASE || 'https://api.tuempresainternacional.com';
     const wsProtocol = apiBase.startsWith('https') ? 'wss:' : 'ws:';
     const wsUrl = apiBase.replace(/^http(s?):/, wsProtocol);
     const socket = new WebSocket(`${wsUrl}/ws/notificaciones`);

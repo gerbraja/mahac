@@ -2,6 +2,8 @@ from pydantic import BaseModel
 from typing import Optional
 from datetime import datetime
 
+from backend.utils.pydantic_compat import OrmBaseModel
+
 
 class ProductBase(BaseModel):
     name: str
@@ -96,12 +98,8 @@ class ProductUpdate(BaseModel):
     active: Optional[bool] = None
 
 
-class Product(ProductBase):
+class Product(ProductBase, OrmBaseModel):
     id: int
     active: bool = True
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
-
-    class Config:
-        from_attributes = True
-        orm_mode = True

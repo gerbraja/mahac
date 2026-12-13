@@ -26,6 +26,7 @@ from backend.services.wallet_ledger_service import LedgerLeg, WalletLedgerServic
 from backend.utils.concurrency import lock_users_ordered, verify_transaction_pin
 from backend.utils.money import ZERO, to_cents, to_decimal
 from backend.utils.rate_limit import limiter
+from backend.utils.timezone import utc_now
 
 router = APIRouter()
 
@@ -115,7 +116,7 @@ def process_wallet_transfer(
         )
 
     # Validar tope acumulado diario (últimas 24 horas) bajo bloqueo FOR UPDATE
-    now_utc = datetime.utcnow()
+    now_utc = utc_now()
     since_24h = now_utc - timedelta(hours=24)
     transferred_last_24h = float(
         db.query(func.sum(WalletTransfer.amount)).filter(

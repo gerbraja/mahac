@@ -3,6 +3,7 @@ from sqlalchemy.orm import relationship
 from datetime import datetime
 from backend.database.connection import Base
 import enum
+from backend.utils.timezone import utc_now
 
 class BonusType(str, enum.Enum):
     PRODUCT_PURCHASE = "product_purchase"  # Bono para compra de productos
@@ -45,7 +46,7 @@ class SpecialBonus(Base):
     awarded_for = Column(String(255))
     
     # Fechas
-    awarded_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    awarded_at = Column(DateTime, default=utc_now, nullable=False)
     expires_at = Column(DateTime, nullable=True)  # Algunos bonos pueden expirar
     used_at = Column(DateTime, nullable=True)
     
@@ -85,7 +86,7 @@ class TravelBonus(Base):
     status = Column(Enum(BonusStatus), default=BonusStatus.ACTIVE, nullable=False)
     
     # Fechas
-    awarded_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    awarded_at = Column(DateTime, default=utc_now, nullable=False)
     expires_at = Column(DateTime, nullable=True)
     
     # Relaciones

@@ -12,6 +12,7 @@ from backend.database.models.unilevel import UnilevelMember, UnilevelCommission
 from backend.database.models.user import User
 from backend.services.wallet_ledger_service import WalletLedgerService
 from backend.utils.money import ZERO, to_decimal
+from backend.utils.timezone import utc_now
 
 # Default percentages by level (fractions)
 UNILEVEL_PERCENTAGES = {
@@ -79,7 +80,7 @@ def calculate_unilevel_commissions(db: Session, seller_id: int, sale_amount: flo
                 if sponsor_user:
                     # Check active_until
                     is_active = False
-                    if sponsor_user.active_until and sponsor_user.active_until >= datetime.utcnow():
+                    if sponsor_user.active_until and sponsor_user.active_until >= utc_now():
                         is_active = True
 
                     if is_active:

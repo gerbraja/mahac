@@ -8,6 +8,8 @@ from backend.database.connection import get_db
 from backend.database.models.user import User
 from backend.database.models.merchant import Merchant
 from backend.routers.auth import get_current_user
+from backend.utils.pydantic_compat import OrmBaseModel
+from backend.utils.timezone import utc_now
 
 def get_current_admin_user(current_user: dict = Depends(get_current_user)):
     is_admin = current_user.get("is_admin", False) if isinstance(current_user, dict) else getattr(current_user, "is_admin", False)
@@ -43,12 +45,9 @@ class MerchantBase(BaseModel):
 class MerchantCreate(MerchantBase):
     pass
 
-class MerchantResponse(MerchantBase):
+class MerchantResponse(MerchantBase, OrmBaseModel):
     id: int
     magic_token: Optional[str] = None
-
-    class Config:
-        orm_mode = True
 
 @router.get("/", response_model=List[MerchantResponse])
 def get_merchants(db: Session = Depends(get_db)):
@@ -162,7 +161,7 @@ def approve_merchant(merchant_id: int, data: ApproveMerchantRequest, db: Session
             transaction_type="store_creation_fee",
             description=f"Cobro por creación de Tienda Virtual: {merchant.name}",
             reference_id=str(merchant.id),
-            created_at=datetime.utcnow()
+            created_at=utc_now()
         )
         db.add(transaction)
         
@@ -185,7 +184,7 @@ def approve_merchant(merchant_id: int, data: ApproveMerchantRequest, db: Session
                         transaction_type="fast_track_bonus",
                         description=f"Ingreso Rápido (10%) por Activación Tienda Virtual de {user.name}",
                         reference_id=str(merchant.id),
-                        created_at=datetime.utcnow()
+                        created_at=utc_now()
                     ))
                     
             # Insert 4 PV to the network (Binary Millonaria and Unilevel)

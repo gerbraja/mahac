@@ -39,6 +39,7 @@ from backend.services.wallet_ledger_service import LedgerLeg, WalletLedgerServic
 from backend.utils.concurrency import verify_transaction_pin
 from backend.utils.money import ZERO, to_cents, to_decimal
 from backend.utils.timezone import now_bogota
+from backend.utils.timezone import utc_now
 
 router = APIRouter()
 
@@ -62,7 +63,7 @@ def get_wallet_summary(
         "amount": r.amount,
         "frozen_until": r.frozen_until,
         "reason": r.reason,
-        "days_remaining": (r.frozen_until - datetime.utcnow()).days
+        "days_remaining": (r.frozen_until - utc_now()).days
     } for r in frozen_records]
 
     # 2. Binary Global Commissions (Standard Binary + Global 2x2)
@@ -585,7 +586,7 @@ def get_release_status(db: Session = Depends(get_db), current_user: User = Depen
             bank_account_number = record.bank_account_number
             bank_account_type = record.bank_account_type
 
-    now_utc = datetime.utcnow()
+    now_utc = utc_now()
     is_pin_locked = bool(current_user.pin_locked_until and current_user.pin_locked_until > now_utc)
     pin_locked_hours = max(1, math.ceil((current_user.pin_locked_until - now_utc).total_seconds() / 3600)) if is_pin_locked else 0
 
@@ -760,7 +761,7 @@ def request_withdrawal(
                     withdrawal_amount_dec = to_cents(withdrawal_amount_dec - total_pending_usd_dec)
                     for tx in pending_txs:
                         tx.status = "paid_by_merchant"
-                        tx.paid_at = datetime.utcnow()
+                        tx.paid_at = utc_now()
                 else:
                     raise HTTPException(status_code=400, detail=f"Tu deuda de comisiones por ventas en efectivo (${float(total_pending_usd_dec):.2f} USD) supera el monto que intentas retirar. Por favor liquida tu deuda primero o aumenta el monto de retiro.")
 

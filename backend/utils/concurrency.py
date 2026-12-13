@@ -6,6 +6,7 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from backend.database.models.user import User
+from backend.utils.timezone import utc_now
 
 
 def lock_users_ordered(db: Session, user_ids: Iterable[Optional[int]]) -> dict[int, User]:
@@ -39,7 +40,7 @@ def verify_transaction_pin(
     """
     from backend.routers.auth import pwd_context
 
-    now_utc = datetime.utcnow()
+    now_utc = utc_now()
     pin_locked_until = getattr(user, "pin_locked_until", None)
     if pin_locked_until and pin_locked_until > now_utc:
         remaining_seconds = (pin_locked_until - now_utc).total_seconds()

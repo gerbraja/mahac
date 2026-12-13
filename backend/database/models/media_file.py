@@ -2,6 +2,7 @@ from sqlalchemy import Column, Integer, String, LargeBinary, DateTime
 from sqlalchemy.orm import deferred
 from datetime import datetime
 from ..connection import Base
+from backend.utils.timezone import utc_now
 
 
 class MediaFile(Base):
@@ -14,4 +15,4 @@ class MediaFile(Base):
     gcs_bucket = Column(String(128), nullable=True)
     gcs_object_name = Column(String(512), nullable=True)
     size_bytes = Column(Integer, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now)

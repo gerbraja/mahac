@@ -4,20 +4,17 @@ from typing import List
 from backend.database.connection import get_db
 from backend.database.models.user import User
 from backend.utils.marketing import format_display_name, COUNTRY_FLAGS
-from pydantic import BaseModel
+from backend.utils.pydantic_compat import OrmBaseModel
 from datetime import datetime
 
 router = APIRouter(prefix="/api/marketing", tags=["Marketing"])
 
 
-class ActiveMemberOut(BaseModel):
+class ActiveMemberOut(OrmBaseModel):
     name: str
     country: str | None
     flag_emoji: str | None
     timestamp: datetime
-
-    class Config:
-        orm_mode = True
 
 
 @router.get("/recent-active", response_model=List[ActiveMemberOut])

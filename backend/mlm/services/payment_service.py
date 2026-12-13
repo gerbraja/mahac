@@ -25,6 +25,7 @@ from backend.services.cloud_tasks_service import (
     enqueue_siigo_invoice_task,
     is_cloud_tasks_enabled,
 )
+from backend.utils.timezone import utc_now
 
 def process_post_payment_commissions(db: Session, user_id: int, total_pv: int, is_activation: bool, total_cop: float = 0.0, total_direct_bonus_pv: float = 0.0, package_level: int = 0):
     """
@@ -47,7 +48,7 @@ def process_post_payment_commissions(db: Session, user_id: int, total_pv: int, i
         user = db.query(User).filter(User.id == user_id).first()
         if user:
             user.status = 'active'
-            user.active_until = datetime.utcnow() + timedelta(days=365)
+            user.active_until = utc_now() + timedelta(days=365)
             db.add(user)
             db.flush()
 
@@ -219,7 +220,7 @@ def process_successful_payment(db: Session, order_id: int, transaction_id: int =
     # 1. Update Order Status
     # All orders start in 'en_preparacion' after payment
     order.status = "en_preparacion"
-    order.payment_confirmed_at = datetime.utcnow()
+    order.payment_confirmed_at = utc_now()
     db.add(order)
     db.commit()
 

@@ -21,6 +21,7 @@ from backend.routers.transport_modules.common import _get_commission_rate, get_f
 from backend.services.exchange_rate_service import ExchangeRateService
 from backend.services.wallet_ledger_service import LedgerLeg, WalletLedgerService
 from backend.utils.money import ZERO, to_decimal
+from backend.utils.timezone import utc_now
 
 router = APIRouter()
 
@@ -122,7 +123,7 @@ def request_trip(payload: TripCreate, db: Session = Depends(get_db), current_use
             "dest_lat": payload.destination_lat,
             "dest_lng": payload.destination_lon,
             "vehicle_type": payload.vehicle_type_requested,
-            "created_at": datetime.utcnow().isoformat()
+            "created_at": utc_now().isoformat()
         }
         
         ref.child(str(trip.id)).set(firebase_payload)
@@ -149,7 +150,7 @@ def get_current_trip(db: Session = Depends(get_db), current_user: User = Depends
     # 2. Check for recently completed trip (last 30 min) to show rating screen
     recently_completed = False
     if not trip:
-        threshold = datetime.utcnow() - timedelta(minutes=30)
+        threshold = utc_now() - timedelta(minutes=30)
         recent_trip = db.query(Trip).filter(
             Trip.passenger_id == user_id,
             Trip.status == TripStatus.COMPLETED,
@@ -248,7 +249,7 @@ def accept_trip(payload: TripAcceptRequest, db: Session = Depends(get_db), curre
 
         # Si el cupo está en mora (Normalización Operativa Día 4+), no puede tomar viajes
         if active_driver_credit and active_driver_credit.deadline_started_at:
-            diff_sec = (datetime.utcnow() - active_driver_credit.deadline_started_at).total_seconds()
+            diff_sec = (utc_now() - active_driver_credit.deadline_started_at).total_seconds()
             days_elapsed_cr = max(1, math.ceil(diff_sec / 86400))
             if days_elapsed_cr >= 4:
                 db.rollback()
@@ -264,7 +265,7 @@ def accept_trip(payload: TripAcceptRequest, db: Session = Depends(get_db), curre
             
             # Si el saldo disponible del cupo queda en <= $5.000 COP, arranca el reloj de 3 días
             if remaining_cupo <= 5000.0 and not active_driver_credit.deadline_started_at:
-                active_driver_credit.deadline_started_at = datetime.utcnow()
+                active_driver_credit.deadline_started_at = utc_now()
 
             driver_earnings_cop = trip.final_price - trip.platform_fee
             driver_earnings_usd = driver_earnings_cop / EXCHANGE_RATE
@@ -272,7 +273,7 @@ def accept_trip(payload: TripAcceptRequest, db: Session = Depends(get_db), curre
             current_user.monthly_earnings = (current_user.monthly_earnings or 0) + driver_earnings_usd
         else:
             # 2. Si no tiene cupo activo, descuenta de su saldo disponible en Billetera (+ crédito por antigüedad si aplica)
-            dias_antiguedad = (datetime.utcnow() - current_user.created_at).days
+            dias_antiguedad = (utc_now() - current_user.created_at).days
             limite_credito = 0.0
             if dias_antiguedad >= 30:
                 limite_credito = (current_user.total_earnings or 0.0) * 0.70
@@ -377,7 +378,7 @@ def make_counter_offer(payload: TripCounterOfferRequest, db: Session = Depends(g
         "vehicle_plate": vehicle.license_plate or "",
         "price": payload.amount,
         "status": "pending",
-        "created_at": datetime.utcnow().isoformat()
+        "created_at": utc_now().isoformat()
     }
 
     try:
@@ -493,7 +494,7 @@ def passenger_accept_offer(payload: PassengerAcceptOfferRequest, db: Session = D
 
         # Si el cupo está en mora (Normalización Operativa Día 4+), no puede tomar viajes
         if active_driver_credit and active_driver_credit.deadline_started_at:
-            diff_sec = (datetime.utcnow() - active_driver_credit.deadline_started_at).total_seconds()
+            diff_sec = (utc_now() - active_driver_credit.deadline_started_at).total_seconds()
             days_elapsed_cr = max(1, math.ceil(diff_sec / 86400))
             if days_elapsed_cr >= 4:
                 db.rollback()
@@ -509,14 +510,14 @@ def passenger_accept_offer(payload: PassengerAcceptOfferRequest, db: Session = D
             
             # Si el saldo disponible del cupo queda en <= $5.000 COP, arranca el reloj de 3 días
             if remaining_cupo <= 5000.0 and not active_driver_credit.deadline_started_at:
-                active_driver_credit.deadline_started_at = datetime.utcnow()
+                active_driver_credit.deadline_started_at = utc_now()
 
             driver_earnings_cop = trip.final_price - trip.platform_fee
             driver_earnings_usd = driver_earnings_cop / EXCHANGE_RATE
             driver.total_earnings = (driver.total_earnings or 0.0) + driver_earnings_usd
             driver.monthly_earnings = (driver.monthly_earnings or 0.0) + driver_earnings_usd
         else:
-            dias_antiguedad = (datetime.utcnow() - driver.created_at).days
+            dias_antiguedad = (utc_now() - driver.created_at).days
             limite_credito = 0.0
             if dias_antiguedad >= 30:
                 limite_credito = (driver.total_earnings or 0.0) * 0.70
@@ -633,7 +634,7 @@ def finish_trip(trip_id: int, db: Session = Depends(get_db), current_user: User 
     trip.platform_fee = platform_fee
     trip.driver_earnings = driver_net_earnings
     trip.status = TripStatus.COMPLETED
-    trip.completed_at = datetime.utcnow()
+    trip.completed_at = utc_now()
 
     locked_users = lock_users_ordered(db, [trip.driver_id, trip.passenger_id])
     driver = locked_users.get(trip.driver_id)
@@ -731,8 +732,8 @@ def finish_trip(trip_id: int, db: Session = Depends(get_db), current_user: User 
             "new_balance_cop": new_driver_cop,
             "passenger_name": (passenger.name or passenger.username) if passenger else "Pasajero TEI",
             "passenger_id": trip.passenger_id,
-            "timestamp": int(datetime.utcnow().timestamp()),
-            "timestamp_iso": datetime.utcnow().isoformat()
+            "timestamp": int(utc_now().timestamp()),
+            "timestamp_iso": utc_now().isoformat()
         }
     else:
         # Liquidación para viaje en efectivo
@@ -747,8 +748,8 @@ def finish_trip(trip_id: int, db: Session = Depends(get_db), current_user: User 
             "cash_to_collect": final_price,
             "passenger_name": (passenger.name or passenger.username) if passenger else "Pasajero TEI",
             "passenger_id": trip.passenger_id,
-            "timestamp": int(datetime.utcnow().timestamp()),
-            "timestamp_iso": datetime.utcnow().isoformat()
+            "timestamp": int(utc_now().timestamp()),
+            "timestamp_iso": utc_now().isoformat()
         }
     
     db.commit()

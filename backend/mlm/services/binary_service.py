@@ -6,6 +6,7 @@ from backend.database.models.binary import BinaryCommission
 from backend.database.models.binary_global import BinaryGlobalMember, BinaryGlobalCommission
 from backend.database.models.user import User
 from backend.mlm.services.plan_loader import PLANS_DIR, load_plan_from_file
+from backend.utils.timezone import utc_now
 
 # Load arrival bonus rules from YAML
 def get_arrival_bonus_rules(plan_file: str = "binario_global/plan_template.yml") -> dict:
@@ -115,7 +116,7 @@ def register_in_binary_global(db: Session, user_id: int) -> BinaryGlobalMember:
         position=position,
         global_position=count + 1,
         is_active=False, # Pre-registered
-        registered_at=datetime.utcnow()
+        registered_at=utc_now()
     )
     new_member.set_expiration() # Set 120 days deadline
     new_member.set_earning_deadline() # Set 367 days earning window
@@ -159,7 +160,7 @@ def process_arrival_bonuses(db: Session, new_member: BinaryGlobalMember, plan_fi
                     BinaryGlobalCommission.user_id == upline.user_id,
                     BinaryGlobalCommission.member_id == new_member.id,
                     BinaryGlobalCommission.level == level_up,
-                    BinaryGlobalCommission.year == datetime.utcnow().year
+                    BinaryGlobalCommission.year == utc_now().year
                 ).first()
                 
                 if not exists:
@@ -168,8 +169,8 @@ def process_arrival_bonuses(db: Session, new_member: BinaryGlobalMember, plan_fi
                         member_id=new_member.id, # Link to the new member who generated this
                         level=level_up,
                         commission_amount=bonus_amount,
-                        year=datetime.utcnow().year,
-                        paid_at=datetime.utcnow()
+                        year=utc_now().year,
+                        paid_at=utc_now()
                     )
                     db.add(comm)
                     
@@ -180,7 +181,7 @@ def process_arrival_bonuses(db: Session, new_member: BinaryGlobalMember, plan_fi
                     user = db.query(User).filter(User.id == upline.user_id).first()
                     if user:
                         is_active_account = False
-                        if user.active_until and user.active_until >= datetime.utcnow():
+                        if user.active_until and user.active_until >= utc_now():
                             is_active_account = True
                             
                         if is_active_account:
@@ -212,7 +213,7 @@ def activate_binary_global(db: Session, user_id: int, plan_file: str = "binario_
         return # Already active
         
     member.is_active = True
-    member.activated_at = datetime.utcnow()
+    member.activated_at = utc_now()
     
     # Set earning deadline (367 days from registration, NOT activation)
     if not member.earning_deadline:
@@ -225,7 +226,7 @@ def activate_binary_global(db: Session, user_id: int, plan_file: str = "binario_
 
 def check_expirations(db: Session):
     """Remove users who exceeded 120 days without activation."""
-    deadline = datetime.utcnow()
+    deadline = utc_now()
     expired_members = db.query(BinaryGlobalMember).filter(
         BinaryGlobalMember.is_active == False,
         BinaryGlobalMember.activation_deadline < deadline

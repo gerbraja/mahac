@@ -17,6 +17,7 @@ from backend.services.exchange_rate_service import ExchangeRateService
 from backend.services.cloud_tasks_service import enqueue_email_task, is_cloud_tasks_enabled
 from backend.utils.email_service import send_physical_sale_confirmation_email
 from backend.utils.auth import SECRET_KEY, ALGORITHM, get_current_user
+from backend.utils.timezone import utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -119,7 +120,7 @@ def report_transaction(
     ).first()
     
     if active_credit and active_credit.deadline_started_at:
-        diff_sec = (datetime.utcnow() - active_credit.deadline_started_at).total_seconds()
+        diff_sec = (utc_now() - active_credit.deadline_started_at).total_seconds()
         days_elapsed = max(1, math.ceil(diff_sec / 86400))
         if days_elapsed >= 4:
             raise HTTPException(
@@ -149,7 +150,7 @@ def report_transaction(
         
         # Si el saldo disponible del cupo queda en $5.000 COP o menos, se activa el plazo de 3 días
         if remaining_cupo <= 5000.0 and not active_credit.deadline_started_at:
-            active_credit.deadline_started_at = datetime.utcnow()
+            active_credit.deadline_started_at = utc_now()
             cupo_note = f"⚠️ Cupo en nivel bajo (${remaining_cupo:,.0f} COP restantes). Se ha activado el plazo oportuno de 3 días para recargar."
         elif remaining_cupo <= 5000.0:
             cupo_note = f"⚠️ Cupo en nivel bajo (${remaining_cupo:,.0f} COP restantes). Plazo oportuno de 3 días en curso."
@@ -414,7 +415,7 @@ def apply_merchant(
         status="pending",
         magic_token=str(uuid.uuid4()),
         terms_accepted=True,
-        terms_accepted_at=datetime.utcnow(),
+        terms_accepted_at=utc_now(),
         terms_accepted_ip=client_ip,
         is_virtual_store=data.is_virtual_store,
         logo_url=data.logo_url,
@@ -609,7 +610,8 @@ def delete_my_product(product_id: int, current_merchant: Merchant = Depends(get_
 from backend.database.models.merchant_product import MerchantProduct
 from backend.database.models.merchant_order import MerchantOrder, MerchantOrderItem, MerchantOrderStatus
 
-from pydantic import BaseModel, Field, validator
+from pydantic import BaseModel, Field
+from backend.utils.pydantic_compat import compat_validator
 
 class StoreConfigUpdate(BaseModel):
     is_virtual_store: bool
@@ -619,7 +621,7 @@ class StoreConfigUpdate(BaseModel):
     store_description: Optional[str] = None
     payment_instructions: Optional[str] = None
 
-    @validator('logo_url', 'banner_url', pre=True)
+    @compat_validator('logo_url', 'banner_url', pre=True)
     def validate_urls(cls, v: Optional[str]) -> Optional[str]:
         if v:
             if not v.lower().startswith(('http://', 'https://')):
@@ -780,7 +782,7 @@ def get_merchant_credit_status(
     overdue_fee_cop = 0.0
 
     if active_credit:
-        now = datetime.utcnow()
+        now = utc_now()
         used_commission_cop = active_credit.used_commission_cop or 0.0
         remaining_balance_cop = max(0.0, active_credit.principal_cop - used_commission_cop)
         
@@ -1010,7 +1012,7 @@ def pay_merchant_credit(
     if not user:
         raise HTTPException(status_code=400, detail="Comercio sin usuario asociado.")
 
-    now = datetime.utcnow()
+    now = utc_now()
     used_commission_cop = active_credit.used_commission_cop or 0.0
     days_elapsed = 0
     overdue_fee_cop = 0.0

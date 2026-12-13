@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from backend.database.models.async_task_job import AsyncTaskJob
 from backend.utils.logging_config import redact_sensitive_text, request_id_ctx
+from backend.utils.timezone import utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -214,7 +215,7 @@ def enqueue_http_task(
         existing.last_error = None
         existing.completed_at = None
         existing.request_id = req_id
-        existing.updated_at = datetime.utcnow()
+        existing.updated_at = utc_now()
         job = existing
         suffix = f"r{existing.attempts + 1}"
     else:
@@ -251,7 +252,7 @@ def enqueue_http_task(
             request_id=req_id,
         )
         job.cloud_task_name = dispatch_res.get("name")
-        job.updated_at = datetime.utcnow()
+        job.updated_at = utc_now()
         db.commit()
         logger.info(
             "Cloud Task enqueued",
@@ -275,7 +276,7 @@ def enqueue_http_task(
         safe_err = redact_sensitive_text(str(exc))[:1000]
         job.status = "failed"
         job.last_error = safe_err
-        job.updated_at = datetime.utcnow()
+        job.updated_at = utc_now()
         db.commit()
         logger.error(
             "Failed dispatching Cloud Task",

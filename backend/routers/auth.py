@@ -10,7 +10,7 @@ from ..services.session_service import (
 )
 from sqlalchemy import func
 from sqlalchemy.orm import Session
-from pydantic import BaseModel, Field, validator
+from pydantic import BaseModel, Field
 from typing import Optional
 from argon2 import PasswordHasher
 from jose import jwt
@@ -28,9 +28,11 @@ from ..utils.websocket_manager import manager
 from ..database.models.honor_rank import HonorRank, UserHonor
 from ..utils.email_service import send_welcome_email
 from ..utils.logging_config import mask_email
+from ..utils.pydantic_compat import compat_validator
 from ..utils.rate_limit import limiter
 from passlib.context import CryptContext
 from ..utils.email_service import send_password_reset_email
+from backend.utils.timezone import utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -91,7 +93,7 @@ class RegisterData(BaseModel):
     municipio_id: Optional[str] = None  # Código DIVIPOLA/DANE 5 dígitos (DIAN obligatorio)
     country: str
 
-    @validator('first_name', 'last_name', 'phone', 'address', 'document_id', pre=True)
+    @compat_validator('first_name', 'last_name', 'phone', 'address', 'document_id', pre=True)
     def no_html(cls, v):
         if v and ('<' in v or '>' in v):
             raise ValueError('Caracteres no permitidos detectados.')
@@ -141,7 +143,7 @@ def register(request: Request, response: Response, data: RegisterData, backgroun
             raise HTTPException(status_code=400, detail="El código de referido no existe. Verifica con tu patrocinador.")
 
         # Daily Referral Limit Check (Max 20 per day)
-        today_start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+        today_start = utc_now().replace(hour=0, minute=0, second=0, microsecond=0)
         daily_referrals = db.query(UserModel).filter(
             UserModel.referred_by_id == referer.id,
             UserModel.created_at >= today_start
@@ -195,7 +197,7 @@ def register(request: Request, response: Response, data: RegisterData, backgroun
             postal_code=data.postal_code,
             municipio_id=data.municipio_id,
             country=data.country,
-            active_until=datetime.utcnow() + timedelta(days=365)
+            active_until=utc_now() + timedelta(days=365)
         )
         
         if referer:
@@ -264,7 +266,7 @@ def register(request: Request, response: Response, data: RegisterData, backgroun
                     "name": format_display_name(full_name),
                     "country": country,
                     "flag_emoji": COUNTRY_FLAGS.get(country, "🌍"),
-                    "timestamp": new_user.created_at.isoformat() if new_user.created_at else datetime.utcnow().isoformat()
+                    "timestamp": new_user.created_at.isoformat() if new_user.created_at else utc_now().isoformat()
                 }
             }
             
@@ -740,7 +742,7 @@ def forgot_password(request: Request, data: ForgotPasswordData, background_tasks
             # Generate secure token and set expiration (1 hour)
             token = secrets.token_urlsafe(48)
             user.reset_token = token
-            user.reset_token_expires = datetime.utcnow() + timedelta(hours=1)
+            user.reset_token_expires = utc_now() + timedelta(hours=1)
 
             db.commit()
 
@@ -780,7 +782,7 @@ def reset_password(request: Request, data: ResetPasswordData, db: Session = Depe
     if not user:
         raise HTTPException(status_code=400, detail="Token inválido o expirado.")
 
-    if not user.reset_token_expires or user.reset_token_expires < datetime.utcnow():
+    if not user.reset_token_expires or user.reset_token_expires < utc_now():
         user.reset_token = None
         user.reset_token_expires = None
         db.commit()
@@ -838,7 +840,7 @@ def magic_merchant_login(request: Request, data: MagicTokenData, db: Session = D
     token = jwt.encode({
         "merchant_id": merchant.id,
         "role": "merchant",
-        "exp": datetime.utcnow() + timedelta(days=7)
+        "exp": utc_now() + timedelta(days=7)
     }, SECRET_KEY, algorithm=ALGORITHM)
     
     return {

@@ -18,6 +18,7 @@ from backend.database.models.product import Product
 from backend.database.models.supplier import Supplier
 from backend.database.models.payment_transaction import PaymentTransaction
 from backend.routers.admin_modules.deps import get_current_admin_user, get_superadmin_user
+from backend.utils.timezone import utc_now
 
 router = APIRouter()
 
@@ -312,7 +313,7 @@ def impersonate_user(
         "impersonated_by": current_user.id,
         "tv": int(getattr(target_user, "token_version", 1) or 1),
         "type": "access",
-        "exp": datetime.utcnow() + timedelta(minutes=30),
+        "exp": utc_now() + timedelta(minutes=30),
     }, SECRET_KEY, algorithm=ALGORITHM)
     
     print(f"[IMPERSONATE] Token generated successfully", flush=True)

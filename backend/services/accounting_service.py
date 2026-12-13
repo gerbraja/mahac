@@ -18,6 +18,7 @@ from backend.database.models.binary import BinaryCommission
 from backend.database.models.sponsorship import SponsorshipCommission
 from backend.services.exchange_rate_service import ExchangeRateService
 from backend.utils.timezone import bogota_datetime_to_utc_naive, now_bogota
+from backend.utils.timezone import utc_now
 
 MESES_ES = {
     1: "Enero", 2: "Febrero", 3: "Marzo", 4: "Abril",
@@ -30,7 +31,7 @@ def get_period_dates(period: str):
     Returns naive UTC (start_dt, end_dt) aligned with America/Bogota calendar boundaries.
     """
     now_co = now_bogota()
-    end = datetime.utcnow()
+    end = utc_now()
     if period == "this_month":
         start = bogota_datetime_to_utc_naive(now_co.year, now_co.month, 1, 0, 0, 0)
     elif period == "last_month":
@@ -309,7 +310,7 @@ def calculate_monthly_company_earnings(db: Session, country: str = None) -> dict
         return months_map[ym]
 
     # Ensure current month always appears even if 0 orders so far
-    now = datetime.utcnow()
+    now = utc_now()
     ensure_month(now)
 
     for o in orders:

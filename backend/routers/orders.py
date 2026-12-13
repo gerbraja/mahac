@@ -22,6 +22,7 @@ from backend.services.cloud_tasks_service import (
     is_cloud_tasks_enabled,
 )
 from backend.utils.email_service import send_order_invoice_email
+from backend.utils.timezone import utc_now
 
 router = APIRouter(prefix="/api/orders", tags=["Orders"])
 
@@ -375,7 +376,7 @@ async def update_order_status(
         order.tracking_number = payload.tracking_number
     
     # Actualizar timestamps según el estado (y sellar payment_confirmed_at para evitar doble pago posterior)
-    now = datetime.utcnow()
+    now = utc_now()
     if payload.status in ["pendiente_envio", "enviado", "completado"] and not order.payment_confirmed_at:
         order.payment_confirmed_at = now
     if payload.status == "enviado" and not order.shipped_at:
@@ -520,7 +521,7 @@ def cleanup_old_orders(db: Session = Depends(get_db), current_user=Depends(get_c
     require_superadmin(current_user)
 
     # 7 days ago
-    cutoff_date = datetime.utcnow() - timedelta(days=7)
+    cutoff_date = utc_now() - timedelta(days=7)
     
     # 1. Find candidates
     orders_to_delete = db.query(Order).filter(

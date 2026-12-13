@@ -1,7 +1,9 @@
 import re
-from pydantic import BaseModel, Field, validator
+from pydantic import BaseModel, Field
 from typing import Optional
 from datetime import datetime
+
+from backend.utils.pydantic_compat import OrmBaseModel, compat_validator
 
 # --- Vehicle Schemas ---
 class VehicleCreate(BaseModel):
@@ -16,7 +18,7 @@ class VehicleCreate(BaseModel):
     license_url: Optional[str] = None
     property_card_url: Optional[str] = None
 
-    @validator('brand')
+    @compat_validator('brand')
     def validate_brand(cls, v):
         if v is not None:
             v = v.strip()
@@ -26,7 +28,7 @@ class VehicleCreate(BaseModel):
                 raise ValueError("La marca solo puede contener letras, números y espacios estándar.")
         return v
 
-    @validator('model')
+    @compat_validator('model')
     def validate_model(cls, v):
         if v is not None:
             v = str(v).strip()
@@ -38,7 +40,7 @@ class VehicleCreate(BaseModel):
                 raise ValueError(f"El año del modelo debe estar entre 1990 y {current_max_year}.")
         return v
 
-    @validator('color')
+    @compat_validator('color')
     def validate_color(cls, v):
         if v is not None:
             v = v.strip()
@@ -48,14 +50,14 @@ class VehicleCreate(BaseModel):
                 raise ValueError("El color solo puede contener letras y espacios.")
         return v
 
-    @validator('license_plate')
+    @compat_validator('license_plate')
     def validate_plate(cls, v):
         v = (v or "").strip().upper().replace(" ", "").replace("-", "")
         if not re.match(r"^[A-Z0-9]{5,7}$", v):
             raise ValueError("Placa inválida. Debe tener entre 5 y 7 caracteres alfanuméricos (ej. ABC123 o ABC12D).")
         return v
 
-    @validator('year')
+    @compat_validator('year')
     def validate_year(cls, v):
         if v is not None:
             current_max_year = datetime.now().year + 1
@@ -63,7 +65,7 @@ class VehicleCreate(BaseModel):
                 raise ValueError(f"El año debe estar entre 1990 y {current_max_year}.")
         return v
 
-class VehicleResponse(BaseModel):
+class VehicleResponse(OrmBaseModel):
     id: int
     user_id: int
     type: str
@@ -84,10 +86,6 @@ class VehicleResponse(BaseModel):
     runt_capture_url: Optional[str] = None
     verifier_notes: Optional[str] = None
     verified_at: Optional[datetime] = None
-    
-    class Config:
-        from_attributes = True
-        orm_mode = True
 
 # --- Trip Schemas ---
 class TripCreate(BaseModel):
@@ -102,7 +100,7 @@ class TripCreate(BaseModel):
     proposed_price: float = Field(..., gt=0, le=50_000_000)
     payment_method: Optional[str] = "cash" # "cash" o "tei_bank"
 
-class TripResponse(TripCreate):
+class TripResponse(TripCreate, OrmBaseModel):
     id: int
     passenger_id: int
     driver_id: Optional[int]
@@ -113,10 +111,6 @@ class TripResponse(TripCreate):
     payment_method: Optional[str] = "cash"
     status: str
     created_at: datetime
-    
-    class Config:
-        from_attributes = True
-        orm_mode = True
 
 # --- Auction Schemas ---
 class TripAcceptRequest(BaseModel):

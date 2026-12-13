@@ -7,6 +7,7 @@ from backend.database.models.user import User
 from backend.database.models.qualified_rank import UserQualifiedRank, QualifiedRank
 from backend.mlm.services.closing_service import _acquire_closing_run, _resolve_period_bounds
 from backend.utils.concurrency import lock_users_ordered
+from backend.utils.timezone import utc_now
 
 MASTER_POOL_NAME = "Master Pool"
 
@@ -51,7 +52,7 @@ def distribute_monthly_pools(db: Session, period: Optional[str] = None):
     """
     period_str, _, _ = _resolve_period_bounds(period)
     run = _acquire_closing_run(db, "global_pool", period_str)
-    now = datetime.utcnow()
+    now = utc_now()
 
     pool = db.query(GlobalPool).filter_by(name=MASTER_POOL_NAME).with_for_update().first()
     if not pool or pool.current_balance <= 0:

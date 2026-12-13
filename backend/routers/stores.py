@@ -14,6 +14,7 @@ from backend.services.wallet_ledger_service import LedgerLeg, WalletLedgerServic
 from backend.utils.money import ZERO, to_decimal
 from backend.utils.auth import get_current_user
 from backend.utils.concurrency import lock_users_ordered, verify_transaction_pin
+from backend.utils.pydantic_compat import list_field
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +87,7 @@ class CheckoutItem(BaseModel):
     options: Optional[str] = None
 
 class StoreCheckoutRequest(BaseModel):
-    items: List[CheckoutItem] = Field(..., min_items=1, max_items=100)
+    items: List[CheckoutItem] = list_field(..., min_items=1, max_items=100)
     payment_mode: str = "direct_cod" # "escrow", "loyalty_bag", or "direct_cod"
     pin: Optional[str] = None
 

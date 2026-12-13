@@ -1,6 +1,8 @@
 from pydantic import BaseModel
 from typing import Optional
 
+from backend.utils.pydantic_compat import OrmBaseModel
+
 class PickupPointBase(BaseModel):
     name: str
     address: str
@@ -18,8 +20,5 @@ class PickupPointUpdate(BaseModel):
     country: Optional[str] = None
     active: Optional[bool] = None
 
-class PickupPointOut(PickupPointBase):
+class PickupPointOut(PickupPointBase, OrmBaseModel):
     id: int
-
-    class Config:
-        orm_mode = True

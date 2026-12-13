@@ -2,6 +2,8 @@ from pydantic import BaseModel
 from typing import Optional
 from datetime import datetime
 
+from backend.utils.pydantic_compat import OrmBaseModel
+
 class SupplierBase(BaseModel):
     name: str
     contact_name: Optional[str] = None
@@ -33,9 +35,6 @@ class SupplierUpdate(BaseModel):
     city: Optional[str] = None
     country: Optional[str] = None
 
-class Supplier(SupplierBase):
+class Supplier(SupplierBase, OrmBaseModel):
     id: int
     created_at: Optional[datetime] = None
-
-    class Config:
-        orm_mode = True

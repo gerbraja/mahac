@@ -1,6 +1,7 @@
 import os
 from datetime import datetime, timedelta
 from unittest.mock import patch
+from backend.utils.timezone import utc_now
 
 os.environ["TESTING"] = "true"
 os.environ["SECRET_KEY"] = "test_secret_key_for_phase1_security_suite_123456"
@@ -85,7 +86,7 @@ def _auth_header(user: User) -> dict:
             "sub": user.username or user.email,
             "is_admin": bool(user.is_admin),
             "admin_role": user.admin_role,
-            "exp": datetime.utcnow() + timedelta(minutes=60),
+            "exp": utc_now() + timedelta(minutes=60),
         },
         SECRET_KEY,
         algorithm=ALGORITHM,

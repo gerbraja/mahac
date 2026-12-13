@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 import logging
 import os
 from typing import Any, Dict, Optional
+from backend.utils.timezone import utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +42,7 @@ async def run_sync_trm_job(
                 db.query(ProductModel).order_by(ProductModel.updated_at.desc()).first()
             )
             if last_updated_product and last_updated_product.updated_at:
-                threshold = datetime.utcnow() - timedelta(hours=47)
+                threshold = utc_now() - timedelta(hours=47)
                 if last_updated_product.updated_at > threshold:
                     return {
                         "status": "skipped",
@@ -68,7 +69,7 @@ async def run_sync_trm_job(
                 ProductModel.price_usd: func.round(
                     cast(ProductModel.price_local / trm_value, Numeric), 2
                 ),
-                ProductModel.updated_at: datetime.utcnow(),
+                ProductModel.updated_at: utc_now(),
             },
             synchronize_session=False,
         )
@@ -153,7 +154,7 @@ def run_monthly_fiscal_closing_job(
             status="running",
             processed_count=0,
             total_distributed_usd=0.0,
-            executed_at=datetime.utcnow(),
+            executed_at=utc_now(),
         )
         db.add(closing_run)
         try:
@@ -167,7 +168,7 @@ def run_monthly_fiscal_closing_job(
     res = execute_monthly_fiscal_closing(db, target_year, target_month, emit_siigo=emit_siigo)
     closing_run.status = "completed"
     closing_run.processed_count = len(res.get("records", []))
-    closing_run.executed_at = datetime.utcnow()
+    closing_run.executed_at = utc_now()
     db.commit()
 
     return {

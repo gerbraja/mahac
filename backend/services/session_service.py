@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from backend.database.models.refresh_token import RefreshToken
 from backend.database.models.user import User
+from backend.utils.timezone import utc_now
 
 REFRESH_COOKIE_NAME = "tei_refresh_token"
 REFRESH_COOKIE_PATH = "/auth"
@@ -103,7 +104,7 @@ def create_access_token(
         "admin_country": getattr(user, "admin_country", None),
         "tv": int(getattr(user, "token_version", 1) or 1),
         "type": "access",
-        "exp": datetime.utcnow() + timedelta(minutes=exp_mins),
+        "exp": utc_now() + timedelta(minutes=exp_mins),
     }
     if extra_claims:
         payload.update(extra_claims)
@@ -158,7 +159,7 @@ def issue_session(
     raw_refresh = secrets.token_urlsafe(48)
     refresh_hash = hash_refresh_token(raw_refresh)
     fam_id = family_id or secrets.token_hex(16)
-    now = datetime.utcnow()
+    now = utc_now()
 
     db.add(
         RefreshToken(
@@ -216,7 +217,7 @@ def rotate_refresh_session(
             detail="Refresh token inválido. Inicia sesión nuevamente.",
         )
 
-    now = datetime.utcnow()
+    now = utc_now()
     if record.revoked_at is not None:
         # Reuse detected: invalidate entire session family immediately
         _revoke_family(db, record.family_id, now)
@@ -299,7 +300,7 @@ def revoke_refresh_token(
             .first()
         )
         if record:
-            record.revoked_at = datetime.utcnow()
+            record.revoked_at = utc_now()
             db.commit()
             revoked = True
     clear_refresh_cookie(response, request)
@@ -308,7 +309,7 @@ def revoke_refresh_token(
 
 def revoke_all_user_sessions(db: Session, user: User) -> int:
     """Increment user.token_version and revoke all active refresh tokens in DB."""
-    now = datetime.utcnow()
+    now = utc_now()
     user.token_version = int(getattr(user, "token_version", 1) or 1) + 1
     db.add(user)
     count = (
