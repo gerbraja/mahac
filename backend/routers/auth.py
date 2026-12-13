@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field, validator
 from typing import Optional
 from argon2 import PasswordHasher
 from jose import jwt
+import hashlib
 import logging
 import os
 import secrets
@@ -22,6 +23,7 @@ from datetime import datetime, timedelta
 from ..database.connection import get_db
 from ..database.models.user import User as UserModel
 from ..database.models.binary_global import BinaryGlobalMember
+from ..services.cloud_tasks_service import enqueue_email_task, is_cloud_tasks_enabled
 from ..utils.websocket_manager import manager
 from ..database.models.honor_rank import HonorRank, UserHonor
 from ..utils.email_service import send_welcome_email
@@ -271,16 +273,30 @@ def register(request: Request, response: Response, data: RegisterData, backgroun
         except Exception as e:
             logger.warning("Error sending WebSocket registration notification: %s", e)
         
-        # Send Welcome Email (Background Task)
-        # We pass necessary info so we don't rely on DB objects inside async task (avoid detachment issues)
+        # Send Welcome Email (Cloud Tasks when enabled, BackgroundTasks fallback otherwise)
         referral_link_url = f"https://tuempresainternacional.com/usuario/{new_user.username}"
-        background_tasks.add_task(
-            send_welcome_email,
-            to_email=new_user.email,
-            username=new_user.username,
-            full_name=new_user.name,
-            referral_link=referral_link_url
-        )
+        welcome_dispatched = False
+        if is_cloud_tasks_enabled():
+            res_welcome = enqueue_email_task(
+                db,
+                email_type="welcome",
+                payload={
+                    "to_email": new_user.email,
+                    "username": new_user.username,
+                    "full_name": new_user.name,
+                    "referral_link": referral_link_url,
+                },
+                task_key=f"email:welcome:user:{new_user.id}",
+            )
+            welcome_dispatched = not res_welcome.get("fallback_required", False)
+        if not welcome_dispatched:
+            background_tasks.add_task(
+                send_welcome_email,
+                to_email=new_user.email,
+                username=new_user.username,
+                full_name=new_user.name,
+                referral_link=referral_link_url
+            )
 
         # Issue short-lived access token + HttpOnly rotating refresh cookie
         session_data = issue_session(db, new_user, response, request)
@@ -729,7 +745,18 @@ def forgot_password(request: Request, data: ForgotPasswordData, background_tasks
             db.commit()
 
             reset_link = f"{FRONTEND_URL}/reset-password?token={token}"
-            background_tasks.add_task(send_password_reset_email, to_email=user.email, reset_link=reset_link)
+            reset_dispatched = False
+            if is_cloud_tasks_enabled():
+                token_tag = hashlib.sha256(token.encode("utf-8")).hexdigest()[:12]
+                res_reset = enqueue_email_task(
+                    db,
+                    email_type="password_reset",
+                    payload={"user_id": user.id},
+                    task_key=f"email:password_reset:user:{user.id}:{token_tag}",
+                )
+                reset_dispatched = not res_reset.get("fallback_required", False)
+            if not reset_dispatched:
+                background_tasks.add_task(send_password_reset_email, to_email=user.email, reset_link=reset_link)
             logger.info("Password reset email queued", extra={"user_id": user.id, "email_masked": masked})
 
     except Exception as e:

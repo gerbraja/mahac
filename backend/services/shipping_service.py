@@ -1,7 +1,10 @@
+import logging
 from typing import List, Dict, Any, Optional
 import random
 import string
 from backend.services.storage_service import upload_to_gcs, generate_shipping_label_filename
+
+logger = logging.getLogger(__name__)
 
 # Constantes Inter Rapidísimo
 ZONAS_AEREAS = {'88', '91', '94', '97', '99'} 
@@ -107,18 +110,28 @@ def generar_guia_interrapidisimo(order, db) -> str:
     - Si es PICKUP: Genera una etiqueta interna.
     - Si es DELIVERY/ACTIVATION: Simula Inter Rapidísimo.
     """
+    existing_tracking = getattr(order, "tracking_number", None)
+    existing_label = getattr(order, "shipping_label_pdf_url", None)
+    if existing_tracking and existing_label:
+        logger.info(
+            "Skipping shipping label generation for Order #%s (already exists: %s)",
+            order.id,
+            existing_tracking,
+        )
+        return existing_tracking
+
     try:
         is_pickup = (getattr(order, 'shipping_type', 'delivery') == "pickup")
         
         if is_pickup:
             # 1. Generar etiqueta interna (ej: LOC-12345)
             num = ''.join(random.choices(string.digits, k=5))
-            tracking_number = f"LOC-{num}"
+            tracking_number = existing_tracking or f"LOC-{num}"
             prefix = "RECOGIDA LOCAL"
         else:
             # 1. Generar número IR (ej: IR123456789)
             num = ''.join(random.choices(string.digits, k=9))
-            tracking_number = f"IR{num}"
+            tracking_number = existing_tracking or f"IR{num}"
             prefix = "INTER RAPIDISIMO"
         
         # 2. Guardar en base de datos inmediatamente
@@ -135,7 +148,8 @@ def generar_guia_interrapidisimo(order, db) -> str:
             try:
                 g_info = json.loads(order.guest_info)
                 customer_name = g_info.get('name', 'Cliente')
-            except: pass
+            except Exception:
+                pass
 
         mock_pdf_content = (
             f"----------------------------------------\n"
@@ -155,9 +169,9 @@ def generar_guia_interrapidisimo(order, db) -> str:
         if gcs_url:
             order.shipping_label_pdf_url = gcs_url
             db.commit()
-            print(f"📦 Guía ({prefix}) generada y respaldada: {gcs_url}")
+            logger.info("Guía (%s) generada y respaldada para orden #%s", prefix, order.id)
             
         return tracking_number
     except Exception as e:
-        print(f"⚠️ Error generando guía: {e}")
+        logger.exception("Error generando guía para orden #%s: %s", getattr(order, "id", None), e)
         return None

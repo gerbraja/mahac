@@ -19,6 +19,12 @@ from backend.utils.money import ZERO, to_decimal
 from backend.services.siigo_service import emit_invoice as emit_siigo_invoice
 from backend.services.shipping_service import generar_guia_interrapidisimo
 from backend.services.notification_service import notify_order_event
+from backend.services.cloud_tasks_service import (
+    enqueue_order_notification_task,
+    enqueue_shipping_label_task,
+    enqueue_siigo_invoice_task,
+    is_cloud_tasks_enabled,
+)
 
 def process_post_payment_commissions(db: Session, user_id: int, total_pv: int, is_activation: bool, total_cop: float = 0.0, total_direct_bonus_pv: float = 0.0, package_level: int = 0):
     """
@@ -217,36 +223,52 @@ def process_successful_payment(db: Session, order_id: int, transaction_id: int =
     db.add(order)
     db.commit()
 
-    # 2. Invoicing triggered immediately upon payment confirmation (User instruction)
+    # 2. Invoicing, Notifications & Logistics (Async via Cloud Tasks when enabled, inline fallback otherwise)
     user = db.query(User).filter(User.id == order.user_id).first() if order.user_id else None
+    use_cloud_tasks = is_cloud_tasks_enabled()
+
     if user and not order.siigo_invoice_id:
-        try:
-            emit_siigo_invoice(order, user, db)
-            print(f"📄 Siigo Invoicing triggered immediately upon payment confirmation for Order #{order.id}")
-        except Exception as e_siigo:
-            print(f"⚠️ Error triggering Siigo Invoice on payment confirmation: {e_siigo}")
+        dispatched = False
+        if use_cloud_tasks:
+            res_siigo = enqueue_siigo_invoice_task(db, order.id)
+            dispatched = not res_siigo.get("fallback_required", False)
+        if not dispatched:
+            try:
+                emit_siigo_invoice(order, user, db)
+                print(f"📄 Siigo Invoicing triggered immediately upon payment confirmation for Order #{order.id}")
+            except Exception as e_siigo:
+                print(f"⚠️ Error triggering Siigo Invoice on payment confirmation: {e_siigo}")
 
     # 2b. 📧 Notificación: Pago Confirmado (Email + WhatsApp cuando esté activo)
-    try:
-        if user:
-            notify_order_event("payment_confirmed", order, user, db)
-    except Exception as e:
-        print(f"⚠️ Error sending payment_confirmed notification: {e}")
+    if user:
+        dispatched_notif = False
+        if use_cloud_tasks:
+            res_notif = enqueue_order_notification_task(db, order.id, "payment_confirmed")
+            dispatched_notif = not res_notif.get("fallback_required", False)
+        if not dispatched_notif:
+            try:
+                notify_order_event("payment_confirmed", order, user, db)
+            except Exception as e:
+                print(f"⚠️ Error sending payment_confirmed notification: {e}")
 
-    # 3. Logistic Automation (Label Generation)
+    # 3. Logistic Automation (Label Generation + In-Transit notification)
     # Now called for ALL physical/pickup/activation orders for identification
     if needs_physical_delivery:
-        try:
-            generar_guia_interrapidisimo(order, db)
-        except Exception as e_ship:
-            print(f"⚠️ Error triggering Shipping Guide/Label: {e_ship}")
+        dispatched_ship = False
+        if use_cloud_tasks:
+            res_ship = enqueue_shipping_label_task(db, order.id, notify_in_transit=not is_pickup)
+            dispatched_ship = not res_ship.get("fallback_required", False)
+        if not dispatched_ship:
+            try:
+                generar_guia_interrapidisimo(order, db)
+            except Exception as e_ship:
+                print(f"⚠️ Error triggering Shipping Guide/Label: {e_ship}")
 
-    # 3b. 📧 Notificación de Rastreo: Si tiene guía individual (envío directo)
-    try:
-        if user and getattr(order, 'tracking_number', None) and not is_pickup:
-            notify_order_event("in_transit", order, user, db)
-    except Exception as e:
-        print(f"⚠️ Error sending in_transit notification: {e}")
+            try:
+                if user and getattr(order, 'tracking_number', None) and not is_pickup:
+                    notify_order_event("in_transit", order, user, db)
+            except Exception as e:
+                print(f"⚠️ Error sending in_transit notification: {e}")
 
     # 4. Update Transaction status
     if transaction_id:

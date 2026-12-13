@@ -346,6 +346,9 @@ app.include_router(cron_router.router)
 from backend.routers import ledger as ledger_router
 app.include_router(ledger_router.router)
 
+from backend.routers import tasks as tasks_router
+app.include_router(tasks_router.router)
+
 logger.info("FastAPI router registration complete")
 
 # ========================================================

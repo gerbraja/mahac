@@ -256,31 +256,28 @@ def _get_template(event: str, order, user, extra: dict = None) -> dict:
 # ENVÍO DE EMAIL
 # ============================================================
 
-def _send_email(to_email: str, subject: str, html: str):
-    """Envía un email via Gmail SMTP. Falla silenciosamente para no bloquear el flujo."""
-    if not EMAIL_SENDER or not EMAIL_PASSWORD:
-        logger.warning("⚠️ EMAIL_SENDER o EMAIL_PASSWORD no configurados. Email NO enviado.")
-        return False
+def _send_email(to_email: str, subject: str, html: str) -> bool:
+    """Envía un email via Mailgun HTTP API o SMTP usando email_service."""
+    from backend.utils.email_service import (
+        _send_email_message,
+        has_email_transport_configured,
+    )
+
     if not to_email:
-        logger.warning("⚠️ Destinatario de email vacío. Saltando.")
-        return False
-    try:
-        msg = MIMEMultipart("alternative")
-        msg["Subject"] = subject
-        msg["From"] = f"TEI Notificaciones <{EMAIL_SENDER}>"
-        msg["To"] = to_email
-        msg.attach(MIMEText(html, "html", "utf-8"))
-
-        with smtplib.SMTP(SMTP_SERVER, SMTP_PORT, timeout=15) as server:
-            server.starttls()
-            server.login(EMAIL_SENDER, EMAIL_PASSWORD.replace(" ", ""))
-            server.sendmail(EMAIL_SENDER, to_email, msg.as_string())
-
-        logger.info(f"📧 Email '{subject}' enviado a {to_email}")
+        logger.warning("Destinatario de email vacío. Saltando.")
         return True
-    except Exception as e:
-        logger.error(f"❌ Error enviando email a {to_email}: {e}")
-        return False
+    if not has_email_transport_configured():
+        logger.warning("Transporte de email no configurado. Email omitido.")
+        return True
+
+    sender_email = os.getenv("EMAIL_SENDER") or "notificaciones@tuempresainternacional.online"
+    return _send_email_message(
+        to_email=to_email,
+        subject=subject,
+        html_content=html,
+        from_name="TEI Notificaciones",
+        from_email=sender_email,
+    )
 
 
 # ============================================================
@@ -349,7 +346,7 @@ def _send_whatsapp(to_phone: str, message: str):
 # FUNCIÓN PRINCIPAL — PUNTO DE ENTRADA
 # ============================================================
 
-def notify_order_event(event: str, order, user, db=None, extra: dict = None):
+def notify_order_event(event: str, order, user, db=None, extra: dict = None) -> bool:
     """
     Envía notificaciones para un evento del ciclo de pedido.
     
@@ -365,11 +362,11 @@ def notify_order_event(event: str, order, user, db=None, extra: dict = None):
     try:
         template = _get_template(event, order, user, extra)
         if not template:
-            logger.warning(f"⚠️ Evento '{event}' no tiene plantilla. Saltando notificación.")
-            return
+            logger.warning("Evento '%s' no tiene plantilla. Saltando notificación.", event)
+            return True
 
         # Enviar Email
-        _send_email(
+        email_ok = _send_email(
             to_email=template["to_email"],
             subject=template["subject"],
             html=template["html"]
@@ -380,7 +377,9 @@ def notify_order_event(event: str, order, user, db=None, extra: dict = None):
             to_phone=template["to_phone"],
             message=template["whatsapp_text"]
         )
+        return bool(email_ok)
 
     except Exception as e:
         # NUNCA debe detener el flujo de pago
-        logger.error(f"❌ Error en notify_order_event('{event}'): {e}")
+        logger.error("Error en notify_order_event('%s'): %s", event, e)
+        return False

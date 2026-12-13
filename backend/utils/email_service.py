@@ -1,20 +1,33 @@
-import smtplib
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
-import os
 import logging
+import os
+import smtplib
 from datetime import datetime
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
 import httpx
 
-# Configure logging
-logging.basicConfig(level=logging.INFO)
+from backend.utils.logging_config import mask_email
+
 logger = logging.getLogger(__name__)
+
+
+def has_email_transport_configured() -> bool:
+    """Return True if Mailgun API or SMTP credentials are configured."""
+    has_mailgun = bool(os.getenv("MAILGUN_API_KEY") and os.getenv("MAILGUN_DOMAIN"))
+    has_smtp = bool(os.getenv("EMAIL_SENDER") and os.getenv("EMAIL_PASSWORD"))
+    return has_mailgun or has_smtp
+
 
 def _send_email_message(to_email: str, subject: str, html_content: str, from_name: str, from_email: str) -> bool:
     """
     Helper function to send email, trying Mailgun API first if configured,
     and falling back to SMTP otherwise.
     """
+    if not to_email:
+        logger.warning("Skipping email send because recipient is empty.")
+        return False
+
+    masked_recipient = mask_email(to_email)
     mailgun_key = os.getenv("MAILGUN_API_KEY")
     mailgun_domain = os.getenv("MAILGUN_DOMAIN")
     mailgun_url = os.getenv("MAILGUN_API_URL", "https://api.mailgun.net").rstrip("/")
@@ -29,15 +42,18 @@ def _send_email_message(to_email: str, subject: str, html_content: str, from_nam
                 "subject": subject,
                 "html": html_content
             }
-            logger.info(f"Sending email to {to_email} via Mailgun HTTP API...")
+            logger.info("Sending email via Mailgun HTTP API", extra={"recipient": masked_recipient})
             response = httpx.post(url, auth=auth, data=data, timeout=10.0)
             if response.status_code == 200:
-                logger.info(f"Email sent successfully via Mailgun to {to_email}")
+                logger.info("Email sent via Mailgun", extra={"recipient": masked_recipient})
                 return True
-            else:
-                logger.error(f"Mailgun API returned status {response.status_code}: {response.text}")
+            logger.error(
+                "Mailgun API error status=%s body=%s",
+                response.status_code,
+                response.text[:300],
+            )
         except Exception as e:
-            logger.error(f"Error sending email via Mailgun API: {str(e)}")
+            logger.error("Error sending email via Mailgun API: %s", type(e).__name__)
             # Fallback to SMTP
 
     # Fallback to SMTP
@@ -62,20 +78,20 @@ def _send_email_message(to_email: str, subject: str, html_content: str, from_nam
         smtp_server = os.getenv("SMTP_SERVER", "smtp.gmail.com")
         smtp_port = int(os.getenv("SMTP_PORT", "587"))
 
-        logger.info(f"Sending email to {to_email} via SMTP ({smtp_server}:{smtp_port})...")
-        with smtplib.SMTP(smtp_server, smtp_port) as server:
+        logger.info("Sending email via SMTP", extra={"recipient": masked_recipient, "smtp_server": smtp_server})
+        with smtplib.SMTP(smtp_server, smtp_port, timeout=15) as server:
             server.starttls()
             server.login(sender_email, clean_password)
             server.sendmail(sender_email, to_email, message.as_string())
 
-        logger.info(f"Email sent successfully via SMTP to {to_email}")
+        logger.info("Email sent via SMTP", extra={"recipient": masked_recipient})
         return True
     except Exception as e:
-        logger.error(f"Failed to send email via SMTP to {to_email}: {str(e)}")
+        logger.error("Failed to send email via SMTP to %s: %s", masked_recipient, e)
         return False
 
 
-def send_welcome_email(to_email: str, username: str, full_name: str, referral_link: str):
+def send_welcome_email(to_email: str, username: str, full_name: str, referral_link: str) -> bool:
     """
     Sends a welcome email to a new user.
     """
@@ -118,7 +134,7 @@ def send_welcome_email(to_email: str, username: str, full_name: str, referral_li
           </body>
         </html>
         """
-        _send_email_message(
+        return _send_email_message(
             to_email=to_email,
             subject="¡Bienvenido a Tienda Virtual TEI! 🚀",
             html_content=html,
@@ -126,10 +142,11 @@ def send_welcome_email(to_email: str, username: str, full_name: str, referral_li
             from_email="bienvenida@tuempresainternacional.online"
         )
     except Exception as e:
-        logger.error(f"Failed in send_welcome_email process to {to_email}: {str(e)}")
+        logger.error("Failed in send_welcome_email process to %s: %s", mask_email(to_email), e)
+        return False
 
 
-def send_order_invoice_email(order_data: dict, user_email: str):
+def send_order_invoice_email(order_data: dict, user_email: str) -> bool:
     """
     Sends an invoice/shipping confirmation email.
     """
@@ -201,7 +218,7 @@ def send_order_invoice_email(order_data: dict, user_email: str):
           </body>
         </html>
         """
-        _send_email_message(
+        return _send_email_message(
             to_email=user_email,
             subject=f"¡Tu pedido #{order_data['id']} ha sido enviado! 📦",
             html_content=html,
@@ -209,10 +226,11 @@ def send_order_invoice_email(order_data: dict, user_email: str):
             from_email="facturacion@tuempresainternacional.online"
         )
     except Exception as e:
-        logger.error(f"Failed in send_order_invoice_email process to {user_email}: {str(e)}")
+        logger.error("Failed in send_order_invoice_email process to %s: %s", mask_email(user_email), e)
+        return False
 
 
-def send_password_reset_email(to_email: str, reset_link: str):
+def send_password_reset_email(to_email: str, reset_link: str) -> bool:
     """
     Sends a password reset email with a secure link.
     """
@@ -262,7 +280,7 @@ def send_password_reset_email(to_email: str, reset_link: str):
           </body>
         </html>
         """
-        _send_email_message(
+        return _send_email_message(
             to_email=to_email,
             subject="🔑 Recuperación de contraseña - Centro Comercial TEI",
             html_content=html,
@@ -270,10 +288,11 @@ def send_password_reset_email(to_email: str, reset_link: str):
             from_email="soporte@tuempresainternacional.online"
         )
     except Exception as e:
-        logger.error(f"Failed in send_password_reset_email process to {to_email}: {str(e)}")
+        logger.error("Failed in send_password_reset_email process to %s: %s", mask_email(to_email), e)
+        return False
 
 
-def send_admin_alert_email(subject: str, alert_message: str):
+def send_admin_alert_email(subject: str, alert_message: str) -> bool:
     """
     Sends a system alert email to the admin.
     """
@@ -291,7 +310,7 @@ def send_admin_alert_email(subject: str, alert_message: str):
         </html>
         """
         admin_email = os.getenv("EMAIL_SENDER", "soporte@tuempresainternacional.online")
-        _send_email_message(
+        return _send_email_message(
             to_email=admin_email,
             subject=subject,
             html_content=html,
@@ -299,7 +318,8 @@ def send_admin_alert_email(subject: str, alert_message: str):
             from_email="alertas@tuempresainternacional.online"
         )
     except Exception as e:
-        logger.error(f"Failed in send_admin_alert_email process: {str(e)}")
+        logger.error("Failed in send_admin_alert_email process: %s", e)
+        return False
 
 
 def send_physical_sale_confirmation_email(
@@ -309,7 +329,7 @@ def send_physical_sale_confirmation_email(
     sale_amount: float,
     commission_amount: float,
     transaction_id: int
-):
+) -> bool:
     try:
         html = f"""
         <html>
@@ -342,7 +362,7 @@ def send_physical_sale_confirmation_email(
           </body>
         </html>
         """
-        _send_email_message(
+        return _send_email_message(
             to_email=to_email,
             subject=f"🛍️ Compra registrada en {merchant_name} - Centro Comercial TEI",
             html_content=html,
@@ -350,4 +370,5 @@ def send_physical_sale_confirmation_email(
             from_email="notificaciones@tuempresainternacional.online"
         )
     except Exception as e:
-        logger.error(f"Failed in send_physical_sale_confirmation_email: {str(e)}")
+        logger.error("Failed in send_physical_sale_confirmation_email: %s", e)
+        return False

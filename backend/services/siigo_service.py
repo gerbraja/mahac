@@ -227,6 +227,19 @@ def build_invoice_payload(order: Order, user: User, payment_method: dict, due_da
 # 5. EMITIR FACTURA — FUNCIÓN PRINCIPAL
 # ─────────────────────────────────────────────────────────────────
 def emit_invoice(order: Order, user: User, db: Session) -> dict:
+    if getattr(order, "siigo_invoice_id", None):
+        logger.info(
+            "Skipping Siigo invoice emit for Order #%s (already emitted: %s)",
+            order.id,
+            order.siigo_invoice_id,
+        )
+        return {
+            "id": order.siigo_invoice_id,
+            "cufe": order.cufe,
+            "status": order.siigo_status or "emitida",
+            "already_emitted": True,
+        }
+
     logger.info(f"📄 Iniciando facturación electrónica — Orden #{order.id}")
     
     if SIIGO_TEST_MODE:

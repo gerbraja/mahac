@@ -16,6 +16,11 @@ from backend.database.models.order import Order
 from backend.database.models.order_item import OrderItem
 from backend.database.models.payment_transaction import PaymentTransaction
 from backend.database.models.user import User
+from backend.services.cloud_tasks_service import (
+    enqueue_email_task,
+    enqueue_siigo_invoice_task,
+    is_cloud_tasks_enabled,
+)
 from backend.utils.email_service import send_order_invoice_email
 
 router = APIRouter(prefix="/api/orders", tags=["Orders"])
@@ -387,16 +392,23 @@ async def update_order_status(
     db.commit()
     db.refresh(order)
 
+    use_cloud_tasks = is_cloud_tasks_enabled()
+
     # Trigger Siigo Invoicing upon dispatch (enviado) or completion (completado)
     if payload.status in ["enviado", "completado"] and not order.siigo_invoice_id and order.user_id:
-        try:
-            from backend.services.siigo_service import emit_invoice as emit_siigo_invoice
-            user_record = db.query(User).filter(User.id == order.user_id).first()
-            if user_record:
-                emit_siigo_invoice(order, user_record, db)
-                print(f"📄 Siigo Invoicing triggered on status '{payload.status}' for Order #{order.id}")
-        except Exception as e_siigo:
-            print(f"⚠️ Error triggering Siigo Invoice on status '{payload.status}': {e_siigo}")
+        dispatched_siigo = False
+        if use_cloud_tasks:
+            res_siigo = enqueue_siigo_invoice_task(db, order.id)
+            dispatched_siigo = not res_siigo.get("fallback_required", False)
+        if not dispatched_siigo:
+            try:
+                from backend.services.siigo_service import emit_invoice as emit_siigo_invoice
+                user_record = db.query(User).filter(User.id == order.user_id).first()
+                if user_record:
+                    emit_siigo_invoice(order, user_record, db)
+                    print(f"📄 Siigo Invoicing triggered on status '{payload.status}' for Order #{order.id}")
+            except Exception as e_siigo:
+                print(f"⚠️ Error triggering Siigo Invoice on status '{payload.status}': {e_siigo}")
 
 
     # EMAIL TRIGGER: Send Invoice/Shipping confirmation
@@ -417,7 +429,21 @@ async def update_order_status(
                     } for item in order.items
                 ]
             }
-            send_order_invoice_email(order_data, user.email) # Sync call
+            dispatched_email = False
+            if use_cloud_tasks:
+                res_email = enqueue_email_task(
+                    db,
+                    email_type="order_invoice",
+                    payload={
+                        "order_id": order.id,
+                        "to_email": user.email,
+                        "order_data": order_data,
+                    },
+                    task_key=f"email:order_invoice:order:{order.id}",
+                )
+                dispatched_email = not res_email.get("fallback_required", False)
+            if not dispatched_email:
+                send_order_invoice_email(order_data, user.email) # Sync fallback
 
     # TRIGGER: Distribute commissions (Centralized Logic, once per order)
     if should_distribute_commissions:

@@ -21,6 +21,7 @@ from backend.database.models.wallet import WalletHistory  # noqa: F401
 from backend.database.models.wallet_ledger import WalletLedgerEntry  # noqa: F401
 from backend.database.models.exchange_rate import ExchangeRateConfig  # noqa: F401
 from backend.database.models.refresh_token import RefreshToken  # noqa: F401
+from backend.database.models.async_task_job import AsyncTaskJob  # noqa: F401
 
 
 SCHEMA_STATEMENTS = [
@@ -242,6 +243,28 @@ SCHEMA_STATEMENTS = [
     "CREATE INDEX IF NOT EXISTS ix_refresh_tokens_family_id ON refresh_tokens(family_id)",
     "CREATE INDEX IF NOT EXISTS ix_refresh_tokens_expires_at ON refresh_tokens(expires_at)",
     "CREATE INDEX IF NOT EXISTS ix_refresh_tokens_revoked_at ON refresh_tokens(revoked_at)",
+    """CREATE TABLE IF NOT EXISTS async_task_jobs (
+        id SERIAL PRIMARY KEY,
+        task_key VARCHAR(160) NOT NULL UNIQUE,
+        queue_name VARCHAR(64) NOT NULL,
+        task_type VARCHAR(64) NOT NULL,
+        endpoint_path VARCHAR(160) NOT NULL,
+        payload_json TEXT NOT NULL,
+        status VARCHAR(32) NOT NULL DEFAULT 'queued',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 5,
+        last_error TEXT NULL,
+        cloud_task_name VARCHAR(300) NULL,
+        request_id VARCHAR(64) NULL,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        completed_at TIMESTAMP NULL
+    )""",
+    "CREATE UNIQUE INDEX IF NOT EXISTS ix_async_task_jobs_task_key ON async_task_jobs(task_key)",
+    "CREATE INDEX IF NOT EXISTS ix_async_task_jobs_queue_name ON async_task_jobs(queue_name)",
+    "CREATE INDEX IF NOT EXISTS ix_async_task_jobs_task_type ON async_task_jobs(task_type)",
+    "CREATE INDEX IF NOT EXISTS ix_async_task_jobs_status ON async_task_jobs(status)",
+    "CREATE INDEX IF NOT EXISTS ix_async_task_jobs_created_at ON async_task_jobs(created_at)",
 ]
 
 

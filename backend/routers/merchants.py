@@ -14,6 +14,7 @@ from backend.database.models.user import User
 from backend.database.models.merchant import Merchant, MerchantCredit
 from backend.database.models.physical_transaction import PhysicalTransaction
 from backend.services.exchange_rate_service import ExchangeRateService
+from backend.services.cloud_tasks_service import enqueue_email_task, is_cloud_tasks_enabled
 from backend.utils.email_service import send_physical_sale_confirmation_email
 from backend.utils.auth import SECRET_KEY, ALGORITHM, get_current_user
 
@@ -204,17 +205,34 @@ def report_transaction(
     
     # Enviar correo de confirmación al afiliado si tiene correo registrado
     if client.email:
-        try:
-            send_physical_sale_confirmation_email(
-                to_email=client.email,
-                user_name=client.name,
-                merchant_name=merchant.name,
-                sale_amount=data.sale_amount,
-                commission_amount=commission_amount,
-                transaction_id=tx.id
+        dispatched_sale_email = False
+        if is_cloud_tasks_enabled():
+            res_sale_email = enqueue_email_task(
+                db,
+                email_type="physical_sale",
+                payload={
+                    "to_email": client.email,
+                    "full_name": client.name,
+                    "merchant_name": merchant.name,
+                    "sale_amount": float(data.sale_amount),
+                    "commission_amount": float(commission_amount),
+                    "transaction_id": tx.id,
+                },
+                task_key=f"email:physical_sale:tx:{tx.id}",
             )
-        except Exception:
-            pass
+            dispatched_sale_email = not res_sale_email.get("fallback_required", False)
+        if not dispatched_sale_email:
+            try:
+                send_physical_sale_confirmation_email(
+                    to_email=client.email,
+                    user_name=client.name,
+                    merchant_name=merchant.name,
+                    sale_amount=data.sale_amount,
+                    commission_amount=commission_amount,
+                    transaction_id=tx.id
+                )
+            except Exception:
+                pass
     
     resp = {
         "message": "Transacción registrada exitosamente.",

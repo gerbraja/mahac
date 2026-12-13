@@ -15,6 +15,11 @@ from ..utils.pagination import (
     resolve_pagination,
 )
 from ..utils.rate_limit import limiter
+from ..services.cloud_tasks_service import (
+    enqueue_kyc_ai_task,
+    is_cloud_tasks_enabled,
+    is_kyc_async_ai_enabled,
+)
 from ..services.kyc_ai_service import validate_documents_with_gemini
 from ..services.storage_service import (
     StorageServiceError,
@@ -126,6 +131,159 @@ def try_decrypt_pdf(content: bytes, password: str) -> bytes:
         
     return content
 
+
+def evaluate_kyc_ai_result(
+    validation_result: dict,
+    input_data: dict,
+) -> tuple[str, Optional[str], dict]:
+    """Apply strict cross-checks against AI-extracted KYC fields."""
+    details = (validation_result or {}).get("details", {}) or {}
+    ai_status = "passed"
+    mismatch_reason = None
+
+    if (validation_result or {}).get("valid"):
+        # Strict Bank Account Number Check (digits only)
+        extracted_acc = "".join(filter(str.isdigit, details.get("bank_account_number") or ""))
+        input_acc = "".join(filter(str.isdigit, input_data.get("input_bank_account_number") or ""))
+
+        if not extracted_acc or extracted_acc != input_acc:
+            ai_status = "mismatched"
+            mismatch_reason = (
+                f"El número de cuenta extraído del certificado bancario "
+                f"({details.get('bank_account_number') or 'No encontrado'}) "
+                f"no coincide con el número ingresado ({input_data.get('input_bank_account_number')})."
+            )
+
+        # Strict Document ID/NIT Check (digits only)
+        if ai_status == "passed":
+            extracted_nit = "".join(filter(str.isdigit, details.get("rut_nit") or ""))
+            extracted_cedula_id = "".join(filter(str.isdigit, details.get("extracted_id_cedula") or ""))
+            input_doc = "".join(filter(str.isdigit, input_data.get("input_document_id_rut") or ""))
+
+            if len(extracted_nit) == len(input_doc) + 1 and extracted_nit[:-1] == input_doc:
+                extracted_nit = extracted_nit[:-1]
+            if len(extracted_cedula_id) == len(input_doc) + 1 and extracted_cedula_id[:-1] == input_doc:
+                extracted_cedula_id = extracted_cedula_id[:-1]
+
+            if (extracted_nit and extracted_nit != input_doc) or (
+                extracted_cedula_id and extracted_cedula_id != input_doc
+            ):
+                mismatch_val = (
+                    details.get("rut_nit")
+                    if extracted_nit != input_doc
+                    else details.get("extracted_id_cedula")
+                )
+                ai_status = "mismatched"
+                mismatch_reason = (
+                    f"El número de documento extraído de los archivos "
+                    f"({mismatch_val or 'No encontrado'}) no coincide con el número ingresado "
+                    f"({input_data.get('input_document_id_rut')})."
+                )
+
+        # Strict City Check (case-insensitive, normalized)
+        if ai_status == "passed":
+            extracted_city = (details.get("rut_city") or "").lower().strip()
+            input_city = (input_data.get("input_city") or "").lower().strip()
+
+            import unicodedata
+
+            def strip_accents(s: str) -> str:
+                return "".join(
+                    c for c in unicodedata.normalize("NFD", s) if unicodedata.category(c) != "Mn"
+                )
+
+            clean_ext_city = strip_accents(extracted_city)
+            clean_inp_city = strip_accents(input_city)
+
+            if clean_ext_city and clean_inp_city not in clean_ext_city and clean_ext_city not in clean_inp_city:
+                ai_status = "mismatched"
+                mismatch_reason = (
+                    f"La ciudad extraída de tu RUT ({details.get('rut_city')}) "
+                    f"no coincide con la ciudad seleccionada ({input_data.get('input_city')})."
+                )
+    else:
+        ai_status = "mismatched"
+        mismatch_reason = (
+            (validation_result or {}).get("reason")
+            or "La IA no pudo procesar los documentos correctamente."
+        )
+
+    return ai_status, mismatch_reason, details
+
+
+def load_kyc_document_bytes(record: ComplianceRecord, doc_type: str) -> Optional[tuple[bytes, str]]:
+    """Load KYC document bytes from private GCS or legacy BYTEA column and detect MIME."""
+    if doc_type not in KYC_DOC_SLOTS:
+        return None
+    gcs_attr, bytes_attr, _filename_attr, _default_name = KYC_DOC_SLOTS[doc_type]
+    gcs_path = getattr(record, gcs_attr, None)
+    file_bytes = None
+    if gcs_path:
+        kyc_bucket = get_kyc_bucket()
+        file_bytes = download_bytes(kyc_bucket, gcs_path)
+    if file_bytes is None:
+        file_bytes = getattr(record, bytes_attr, None)
+    if not file_bytes:
+        return None
+    safe_mime = _detect_safe_kyc_mime(bytes(file_bytes)) or "application/octet-stream"
+    return bytes(file_bytes), safe_mime
+
+
+def run_kyc_ai_for_record(db: Session, record: ComplianceRecord, user: User) -> dict:
+    """Download stored KYC documents for a ComplianceRecord and run Gemini + strict validation."""
+    rut_loaded = load_kyc_document_bytes(record, "rut")
+    cedula_loaded = load_kyc_document_bytes(record, "cedula")
+    bank_loaded = load_kyc_document_bytes(record, "bank")
+    if not rut_loaded or not cedula_loaded or not bank_loaded:
+        raise ValueError("Missing stored KYC documents for AI validation")
+
+    user_data = {
+        "name": user.name,
+        "document_id": user.document_id,
+        "input_full_name_cedula": record.input_full_name_cedula,
+        "input_document_id_rut": record.input_document_id_rut,
+        "input_address": record.input_address,
+        "input_department": record.input_department,
+        "input_city": record.input_city,
+        "input_bank_name": record.input_bank_name,
+        "input_bank_account_type": record.input_bank_account_type,
+        "input_bank_account_number": record.input_bank_account_number,
+    }
+    validation_result = validate_documents_with_gemini(
+        rut_loaded, cedula_loaded, bank_loaded, user_data
+    )
+    reason_raw = str((validation_result or {}).get("reason") or "")
+    if not (validation_result or {}).get("valid") and reason_raw.startswith(
+        "System error during validation:"
+    ):
+        raise RuntimeError(reason_raw)
+
+    ai_status, mismatch_reason, details = evaluate_kyc_ai_result(
+        validation_result,
+        {
+            "input_bank_account_number": record.input_bank_account_number,
+            "input_document_id_rut": record.input_document_id_rut,
+            "input_city": record.input_city,
+        },
+    )
+    record.bank_name = details.get("bank_name")
+    record.bank_account_number = details.get("bank_account_number")
+    record.bank_account_type = details.get("bank_account_type")
+    record.rut_nit = details.get("rut_nit")
+    record.rut_city = details.get("rut_city")
+    record.tax_regime = details.get("rut_regime")
+    record.extracted_metadata = json.dumps(details)
+    record.ai_validation_status = ai_status
+    record.rejection_reason = mismatch_reason
+    db.commit()
+    db.refresh(record)
+    return {
+        "record_id": record.id,
+        "ai_validation_status": ai_status,
+        "reason": mismatch_reason,
+    }
+
+
 # --- USER ENDPOINTS ---
 
 @router.post("/validate")
@@ -205,62 +363,20 @@ async def validate_kyc_documents(
         "input_bank_account_number": data.get("input_bank_account_number")
     }
 
-    # 1. AI Validation
-    validation_result = validate_documents_with_gemini(
-        (rut_content, rut_safe_mime), 
-        (cedula_content, cedula_safe_mime), 
-        (bank_content, bank_safe_mime), 
-        user_data
-    )
-    
-    details = validation_result.get("details", {}) or {}
-    ai_status = "passed"
-    mismatch_reason = None
-    
-    # 2. Strict checks if AI validation was structurally valid
-    if validation_result.get("valid"):
-        # 2a. Strict Bank Account Number Check (digits only)
-        extracted_acc = "".join(filter(str.isdigit, details.get("bank_account_number") or ""))
-        input_acc = "".join(filter(str.isdigit, data.get("input_bank_account_number") or ""))
-        
-        if not extracted_acc or extracted_acc != input_acc:
-            ai_status = "mismatched"
-            mismatch_reason = f"El número de cuenta extraído del certificado bancario ({details.get('bank_account_number') or 'No encontrado'}) no coincide con el número ingresado ({data.get('input_bank_account_number')})."
-            
-        # 2b. Strict Document ID/NIT Check (digits only)
-        if ai_status == "passed":
-            extracted_nit = "".join(filter(str.isdigit, details.get("rut_nit") or ""))
-            extracted_cedula_id = "".join(filter(str.isdigit, details.get("extracted_id_cedula") or ""))
-            input_doc = "".join(filter(str.isdigit, data.get("input_document_id_rut") or ""))
-            
-            if len(extracted_nit) == len(input_doc) + 1 and extracted_nit[:-1] == input_doc:
-                extracted_nit = extracted_nit[:-1]
-            if len(extracted_cedula_id) == len(input_doc) + 1 and extracted_cedula_id[:-1] == input_doc:
-                extracted_cedula_id = extracted_cedula_id[:-1]
-                
-            if (extracted_nit and extracted_nit != input_doc) or (extracted_cedula_id and extracted_cedula_id != input_doc):
-                mismatch_val = details.get('rut_nit') if extracted_nit != input_doc else details.get('extracted_id_cedula')
-                ai_status = "mismatched"
-                mismatch_reason = f"El número de documento extraído de los archivos ({mismatch_val or 'No encontrado'}) no coincide con el número ingresado ({data.get('input_document_id_rut')})."
-                
-        # 2c. Strict City Check (case-insensitive, normalized)
-        if ai_status == "passed":
-            extracted_city = (details.get("rut_city") or "").lower().strip()
-            input_city = (data.get("input_city") or "").lower().strip()
-            
-            import unicodedata
-            def strip_accents(s):
-                return "".join(c for c in unicodedata.normalize("NFD", s) if unicodedata.category(c) != "Mn")
-                
-            clean_ext_city = strip_accents(extracted_city)
-            clean_inp_city = strip_accents(input_city)
-            
-            if clean_ext_city and clean_inp_city not in clean_ext_city and clean_ext_city not in clean_inp_city:
-                ai_status = "mismatched"
-                mismatch_reason = f"La ciudad extraída de tu RUT ({details.get('rut_city')}) no coincide con la ciudad seleccionada ({data.get('input_city')})."
+    async_kyc_ai = is_kyc_async_ai_enabled()
+    if async_kyc_ai:
+        details = {}
+        ai_status = "processing"
+        mismatch_reason = None
     else:
-        ai_status = "mismatched"
-        mismatch_reason = validation_result.get("reason") or "La IA no pudo procesar los documentos correctamente."
+        # 1. Synchronous AI Validation (default when KYC_ASYNC_AI_ENABLED is off)
+        validation_result = validate_documents_with_gemini(
+            (rut_content, rut_safe_mime),
+            (cedula_content, cedula_safe_mime),
+            (bank_content, bank_safe_mime),
+            user_data,
+        )
+        ai_status, mismatch_reason, details = evaluate_kyc_ai_result(validation_result, data)
 
     # 3. Create or update ComplianceRecord
     record = db.query(ComplianceRecord).filter(ComplianceRecord.user_id == current_user.id).first()
@@ -420,7 +536,18 @@ async def validate_kyc_documents(
         for old_path in old_gcs_paths:
             if old_path not in new_path_set:
                 delete_blob(kyc_bucket, old_path)
-    
+
+    if async_kyc_ai:
+        enqueue_res = enqueue_kyc_ai_task(db, record.id, force_requeue=True)
+        if enqueue_res.get("fallback_required"):
+            try:
+                sync_res = run_kyc_ai_for_record(db, record, current_user)
+                ai_status = sync_res["ai_validation_status"]
+                mismatch_reason = sync_res["reason"]
+                details = json.loads(record.extracted_metadata or "{}")
+            except Exception as exc:
+                logger.warning("Async KYC fallback execution failed for record %s: %s", record.id, exc)
+
     return {
         "status": "pending",
         "message": "Documentos recibidos. Tu verificación de KYC está pendiente de revisión por la administración.",
@@ -801,6 +928,42 @@ def reject_kyc(
     
     db.commit()
     return {"status": "success", "message": "KYC rechazado exitosamente."}
+
+
+@router.post("/admin/records/{record_id}/revalidate-ai")
+def admin_revalidate_kyc_ai(
+    record_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Trigger or enqueue Gemini AI cross-validation for an existing ComplianceRecord."""
+    if not current_user.is_admin:
+        raise HTTPException(status_code=403, detail="Not authorized")
+
+    record = db.query(ComplianceRecord).filter(ComplianceRecord.id == record_id).first()
+    if not record:
+        raise HTTPException(status_code=404, detail="Record not found")
+
+    user = record.user
+    if not user:
+        raise HTTPException(status_code=404, detail="Associated user not found")
+
+    verify_country_admin_scope(current_user, user.country)
+
+    if is_cloud_tasks_enabled():
+        record.ai_validation_status = "processing"
+        db.commit()
+        res = enqueue_kyc_ai_task(db, record.id, force_requeue=True)
+        if not res.get("fallback_required"):
+            return {"status": "queued", "record_id": record.id, **res}
+
+    try:
+        res = run_kyc_ai_for_record(db, record, user)
+        return {"status": "completed", **res}
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err))
+    except Exception as err:
+        raise HTTPException(status_code=503, detail=f"Error revalidando KYC con IA: {err}")
 
 
 
