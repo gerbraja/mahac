@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from backend.database.connection import get_db
 from backend.database.models.user import User
+from backend.utils.logging_config import set_sentry_user_context
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +54,7 @@ def _validate_user_and_token_claims(
                 status_code=401,
                 detail="Sesión revocada. Inicia sesión nuevamente.",
             )
+    set_sentry_user_context(user)
     return user
 
 

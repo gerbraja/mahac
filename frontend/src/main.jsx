@@ -4,6 +4,10 @@ import { BrowserRouter } from "react-router-dom";
 import App from "./App";
 import "./index.css";
 import { CartProvider } from "./context/CartContext";
+import { initFrontendSentry, syncSentryUserFromStorage } from "./utils/sentry";
+
+initFrontendSentry();
+syncSentryUserFromStorage();
 
 // Global handler for dynamic import (chunk) failures
 const handleChunkError = (err) => {

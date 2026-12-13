@@ -11,6 +11,7 @@ from backend.utils.logging_config import (
     init_sentry,
     request_id_ctx,
     sanitize_request_id,
+    set_sentry_request_context,
 )
 
 configure_logging()
@@ -173,6 +174,11 @@ async def request_context_and_logging_middleware(request, call_next):
     req_id = sanitize_request_id(request.headers.get("x-request-id"))
     token = request_id_ctx.set(req_id)
     request.state.request_id = req_id
+    set_sentry_request_context(
+        request_id=req_id,
+        path=request.url.path,
+        method=request.method,
+    )
     start = time.perf_counter()
     client_ip = get_client_ip(request)
     try:

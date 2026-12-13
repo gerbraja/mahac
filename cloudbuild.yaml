@@ -64,7 +64,16 @@ steps:
     dir: 'frontend'
     env:
       - 'VITE_API_BASE=https://api.tuempresainternacional.com'
+      - 'VITE_SENTRY_DSN=${_VITE_SENTRY_DSN}'
+      - 'VITE_SENTRY_ENVIRONMENT=${_VITE_SENTRY_ENVIRONMENT}'
+      - 'VITE_SENTRY_RELEASE=tei-frontend-${SHORT_SHA}'
+      - 'VITE_SENTRY_TRACES_SAMPLE_RATE=${_VITE_SENTRY_TRACES_SAMPLE_RATE}'
       - 'NODE_OPTIONS=--max-old-space-size=3072'
+
+substitutions:
+  _VITE_SENTRY_DSN: ''
+  _VITE_SENTRY_ENVIRONMENT: 'production'
+  _VITE_SENTRY_TRACES_SAMPLE_RATE: '0.1'
 
 images:
   - 'gcr.io/$PROJECT_ID/mlm-backend:$SHORT_SHA'

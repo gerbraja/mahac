@@ -1,4 +1,5 @@
 import axios from "axios";
+import { captureApiError, clearSentryUser } from "../utils/sentry";
 
 // Support both NEXT_PUBLIC_API_BASE (Next.js) and REACT_APP_API_BASE (CRA/Vite)
 const BASE = import.meta.env.VITE_API_BASE || "https://api.tuempresainternacional.com";
@@ -13,6 +14,7 @@ export const clearLocalSession = () => {
   localStorage.removeItem('token');
   localStorage.removeItem('userId');
   localStorage.removeItem('admin_token');
+  clearSentryUser();
 };
 
 export const logoutSession = async (allDevices = false) => {
@@ -77,6 +79,10 @@ api.interceptors.response.use(
   async (error) => {
     const originalRequest = error?.config;
     const status = error?.response?.status;
+
+    if (!status || status >= 500) {
+      captureApiError(error);
+    }
 
     if (
       status !== 401 ||

@@ -11,6 +11,7 @@ import StoreDirectory from './pages/stores/StoreDirectory';
 import Storefront from './pages/stores/Storefront';
 import StoreCheckout from './pages/stores/StoreCheckout';
 import ProtectedRoute from './components/ProtectedRoute';
+import { captureFrontendException } from './utils/sentry';
 
 // Lazy imports for pages
 const MatrixView = React.lazy(() => import("./pages/dashboard/MatrixView"));
@@ -94,7 +95,7 @@ function RegisterRedirect() {
 class ErrorBoundary extends React.Component {
   constructor(props) {
     super(props);
-    this.state = { hasError: false, error: null, errorInfo: null };
+    this.state = { hasError: false, error: null, errorInfo: null, eventId: null };
   }
 
   static getDerivedStateFromError(error) {
@@ -103,7 +104,6 @@ class ErrorBoundary extends React.Component {
 
   componentDidCatch(error, errorInfo) {
     console.error("Uncaught error:", error, errorInfo);
-    this.setState({ error, errorInfo });
 
     // Auto-recuperación ante despliegues nuevos (chunk desactualizado)
     const isChunkError = error?.message && (
@@ -112,6 +112,15 @@ class ErrorBoundary extends React.Component {
       error.message.includes("Loading chunk") ||
       error.message.includes("error loading dynamically imported module")
     );
+
+    const eventId = !isChunkError
+      ? captureFrontendException(error, {
+          tags: { boundary: "root_error_boundary" },
+          extra: { componentStack: errorInfo?.componentStack || "" },
+        })
+      : null;
+
+    this.setState({ error, errorInfo, eventId: eventId || null });
 
     if (isChunkError) {
       const lastReload = sessionStorage.getItem("tei_chunk_reload");
@@ -156,6 +165,11 @@ class ErrorBoundary extends React.Component {
           >
             {isChunkError ? "Actualizar Ahora" : "Recargar Página"}
           </button>
+          {this.state.eventId && !isChunkError && (
+            <p className="text-xs text-gray-500 mt-4 font-mono">
+              Referencia de soporte: {this.state.eventId}
+            </p>
+          )}
           {import.meta.env.DEV && (
             <details className="mt-8 p-4 bg-white rounded shadow max-w-4xl overflow-auto text-left w-full">
               <summary className="cursor-pointer font-bold text-gray-500 text-xs">Ver Detalles Técnicos</summary>

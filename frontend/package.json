@@ -9,6 +9,7 @@
   },
   "dependencies": {
     "@react-google-maps/api": "^2.20.8",
+    "@sentry/react": "^8.55.2",
     "axios": "^1.6.0",
     "country-state-city": "^3.2.1",
     "firebase": "^12.19.0",

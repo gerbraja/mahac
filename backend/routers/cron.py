@@ -16,6 +16,7 @@ from backend.services.background_tasks import (
 )
 from backend.services.blob_migration_service import migrate_blobs_to_gcs
 from backend.utils.auth import get_current_user_optional
+from backend.utils.logging_config import capture_sentry_exception
 
 router = APIRouter(prefix="/api/cron", tags=["Cloud Scheduler Crons"])
 
@@ -83,6 +84,7 @@ async def cron_sync_trm(
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         db.rollback()
+        capture_sentry_exception(e, tags={"component": "cloud_scheduler", "cron_job": "sync-trm"})
         raise HTTPException(status_code=500, detail=f"Error ejecutando cron sync-trm: {e}")
 
 
@@ -95,6 +97,9 @@ def cron_sync_allied_commerces(
         return run_sync_allied_commerces_job(db)
     except Exception as e:
         db.rollback()
+        capture_sentry_exception(
+            e, tags={"component": "cloud_scheduler", "cron_job": "sync-allied-commerces"}
+        )
         raise HTTPException(status_code=500, detail=f"Error sincronizando comercios aliados: {e}")
 
 
@@ -127,6 +132,9 @@ def cron_monthly_fiscal_closing(
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         db.rollback()
+        capture_sentry_exception(
+            e, tags={"component": "cloud_scheduler", "cron_job": "monthly-fiscal-closing"}
+        )
         raise HTTPException(status_code=500, detail=f"Error en cierre fiscal mensual: {e}")
 
 
@@ -157,4 +165,7 @@ def cron_migrate_blobs_to_gcs(
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         db.rollback()
+        capture_sentry_exception(
+            e, tags={"component": "cloud_scheduler", "cron_job": "migrate-blobs-to-gcs"}
+        )
         raise HTTPException(status_code=500, detail=f"Error migrando blobs a GCS: {e}")

@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { api } from '../api/api';
 import TeiLogo from '../components/TeiLogo';
+import { syncSentryUserFromStorage } from '../utils/sentry';
 
 const CompleteRegistration = React.lazy(() => import('./CompleteRegistration'));
 
@@ -47,6 +48,8 @@ export default function Login() {
             } catch (err) {
                 console.warn("Could not fetch user info immediately, but proceeding.", err);
             }
+
+            syncSentryUserFromStorage();
 
             const queryReturnTo = new URLSearchParams(location.search).get('returnTo');
             let returnTo = location.state?.from || queryReturnTo || localStorage.getItem('returnTo');

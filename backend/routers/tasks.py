@@ -44,7 +44,11 @@ from backend.utils.email_service import (
     send_physical_sale_confirmation_email,
     send_welcome_email,
 )
-from backend.utils.logging_config import redact_sensitive_text, request_id_ctx
+from backend.utils.logging_config import (
+    capture_sentry_exception,
+    redact_sensitive_text,
+    request_id_ctx,
+)
 from backend.utils.pagination import (
     apply_pagination_headers,
     build_paginated_payload,
@@ -238,6 +242,23 @@ def _run_tracked_task(
                 "error": safe_err,
             },
         )
+        capture_sentry_exception(
+            exc,
+            tags={
+                "component": "cloud_tasks",
+                "queue_name": queue_name,
+                "task_type": task_type,
+                "dead_letter": "true",
+                "error_kind": "permanent",
+            },
+            extras={
+                "job_id": job_pk,
+                "task_key": task_key,
+                "attempts": attempt,
+                "max_attempts": max_attempts,
+                "error": safe_err,
+            },
+        )
         return {
             "status": "dead_letter",
             "job_id": job_pk,
@@ -263,6 +284,23 @@ def _run_tracked_task(
                     "task_key": task_key,
                     "task_type": task_type,
                     "attempts": attempt,
+                    "error": safe_err,
+                },
+            )
+            capture_sentry_exception(
+                exc,
+                tags={
+                    "component": "cloud_tasks",
+                    "queue_name": queue_name,
+                    "task_type": task_type,
+                    "dead_letter": "true",
+                    "error_kind": "exhausted",
+                },
+                extras={
+                    "job_id": job_pk,
+                    "task_key": task_key,
+                    "attempts": attempt,
+                    "max_attempts": max_attempts,
                     "error": safe_err,
                 },
             )
