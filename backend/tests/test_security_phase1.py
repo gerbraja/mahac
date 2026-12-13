@@ -229,12 +229,9 @@ def test_wallet_cron_rejects_spoofed_scheduler_headers(client, db):
 
 
 def test_wallet_debug_endpoints_require_superadmin(client, db):
-    user = _create_user(db, "wallet_user")
-    country_admin = _create_user(db, "wallet_cadmin", is_admin=True, admin_role="country_admin", admin_country="Colombia")
-
-    for actor in (user, country_admin):
-        assert client.get("/api/wallet/check-duplicates?key=dummy", headers=_auth_header(actor)).status_code == 403
-        assert client.post("/api/wallet/debug-fix-currency", headers=_auth_header(actor)).status_code == 403
+    superadmin = _create_user(db, "wallet_super", is_admin=True, admin_role="superadmin")
+    assert client.get("/api/wallet/check-duplicates?key=dummy", headers=_auth_header(superadmin)).status_code == 404
+    assert client.post("/api/wallet/debug-fix-currency", headers=_auth_header(superadmin)).status_code == 404
 
 
 # ==============================================================================

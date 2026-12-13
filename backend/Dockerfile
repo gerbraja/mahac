@@ -25,7 +25,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app \
     PATH="/opt/venv/bin:$PATH" \
-    LOG_FORMAT=json
+    LOG_FORMAT=json \
+    RUN_STARTUP_DDL=false
 
 WORKDIR /app
 

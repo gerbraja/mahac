@@ -305,17 +305,25 @@ def backfill_merchant_magic_tokens(target_engine) -> None:
         logger.warning("Could not batch update magic_tokens: %s", _m_err)
 
 
+def is_startup_ddl_enabled() -> bool:
+    """Return True only when RUN_STARTUP_DDL explicitly enables startup DDL."""
+    raw = (os.getenv("RUN_STARTUP_DDL") or "false").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
 def run_startup_db_bootstrap(target_engine) -> None:
-    """Initialize tables/patches unless disabled for tests or pure Alembic runs."""
+    """Initialize tables/patches only when explicitly enabled; production uses Alembic."""
     if os.getenv("TESTING") == "true":
         return
 
-    if os.getenv("RUN_STARTUP_DDL", "true").lower() == "true":
-        try:
-            logger.info("Running Base.metadata.create_all(bind=engine)")
-            Base.metadata.create_all(bind=target_engine)
-        except Exception as _create_err:
-            logger.warning("Warning during Base.metadata.create_all: %s", _create_err)
-        apply_startup_schema_patches(target_engine)
+    if not is_startup_ddl_enabled():
+        logger.info("Startup DDL disabled (RUN_STARTUP_DDL=false); schema managed via Alembic.")
+        return
 
+    try:
+        logger.info("Running Base.metadata.create_all(bind=engine)")
+        Base.metadata.create_all(bind=target_engine)
+    except Exception as _create_err:
+        logger.warning("Warning during Base.metadata.create_all: %s", _create_err)
+    apply_startup_schema_patches(target_engine)
     backfill_merchant_magic_tokens(target_engine)

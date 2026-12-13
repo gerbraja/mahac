@@ -1,6 +1,6 @@
 from fastapi import APIRouter
 
-from backend.routers.admin_modules import maintenance, payments, ranks, reports, users
+from backend.routers.admin_modules import payments, ranks, reports, users
 from backend.routers.admin_modules.deps import (  # noqa: F401
     _get_period_range,
     get_current_admin_user,
@@ -21,4 +21,3 @@ router.include_router(users.router)
 router.include_router(payments.router)
 router.include_router(ranks.router)
 router.include_router(reports.router)
-router.include_router(maintenance.router)

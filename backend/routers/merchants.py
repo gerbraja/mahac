@@ -24,41 +24,6 @@ router = APIRouter(prefix="/merchants", tags=["merchants"])
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login")
 
-@router.get("/fix-db-virtual")
-def fix_db_virtual(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    if not getattr(current_user, "is_admin", False):
-        raise HTTPException(status_code=403, detail="Not authorized")
-    from sqlalchemy import text
-    from backend.database.connection import engine, Base
-    from backend.database.models.merchant_product import MerchantProduct
-    from backend.database.models.merchant_order import MerchantOrder, MerchantOrderItem
-    
-    # Create new tables
-    Base.metadata.create_all(bind=engine)
-    
-    alter_statements = [
-        "ALTER TABLE merchants ADD COLUMN IF NOT EXISTS is_virtual_store BOOLEAN DEFAULT FALSE;",
-        "ALTER TABLE merchants ADD COLUMN IF NOT EXISTS store_slug VARCHAR(255) UNIQUE;",
-        "ALTER TABLE merchants ADD COLUMN IF NOT EXISTS logo_url VARCHAR(255);",
-        "ALTER TABLE merchants ADD COLUMN IF NOT EXISTS banner_url VARCHAR(255);",
-        "ALTER TABLE merchants ADD COLUMN IF NOT EXISTS store_description VARCHAR(1000);",
-        "ALTER TABLE merchants ADD COLUMN IF NOT EXISTS payment_instructions VARCHAR(2000);",
-        "ALTER TABLE merchant_credits ADD COLUMN IF NOT EXISTS used_commission_cop FLOAT DEFAULT 0.0;",
-        "ALTER TABLE merchant_credits ADD COLUMN IF NOT EXISTS deadline_started_at TIMESTAMP NULL;"
-    ]
-    
-    results = []
-    for stmt in alter_statements:
-        try:
-            db.execute(text(stmt))
-            db.commit()
-            results.append(f"Éxito: {stmt}")
-        except Exception as e:
-            db.rollback()
-            results.append(f"Omitido/Error en {stmt}: {str(e)}")
-            
-    return {"status": "ok", "results": results}
-
 # Dependency to verify the user is a merchant
 def get_current_merchant(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)) -> Merchant:
     try:

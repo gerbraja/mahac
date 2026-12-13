@@ -289,10 +289,6 @@ app.include_router(admin_pools.router)
 from backend.routers import pickup_points
 app.include_router(pickup_points.router)
 
-# Data Fix Endpoint (Admin)
-from backend.routers import fix_balance
-app.include_router(fix_balance.router)
-
 # Upgrade Router (Package Advances)
 from backend.routers import upgrade
 app.include_router(upgrade.router)

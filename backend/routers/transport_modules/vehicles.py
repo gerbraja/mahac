@@ -1,7 +1,6 @@
 import os
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
-from sqlalchemy import text
 from datetime import datetime
 from backend.database.connection import get_db
 from backend.database.models.user import User
@@ -12,42 +11,6 @@ from backend.routers.transport_modules.common import logger
 from backend.services.exchange_rate_service import ExchangeRateService
 
 router = APIRouter()
-
-
-@router.get("/emergency-migrate")
-def emergency_migrate(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    if not getattr(current_user, "is_admin", False):
-        raise HTTPException(status_code=403, detail="Not authorized")
-    results = {}
-    migrations = [
-        ("rating_avg", "ALTER TABLE users ADD COLUMN IF NOT EXISTS rating_avg FLOAT DEFAULT 5.0;"),
-        ("rating_count", "ALTER TABLE users ADD COLUMN IF NOT EXISTS rating_count INTEGER DEFAULT 0;"),
-        ("driver_rating", "ALTER TABLE trips ADD COLUMN IF NOT EXISTS driver_rating INTEGER;"),
-        ("passenger_rating", "ALTER TABLE trips ADD COLUMN IF NOT EXISTS passenger_rating INTEGER;"),
-        ("driver_rating_comment", "ALTER TABLE trips ADD COLUMN IF NOT EXISTS driver_rating_comment VARCHAR(255);"),
-        ("passenger_rating_comment", "ALTER TABLE trips ADD COLUMN IF NOT EXISTS passenger_rating_comment VARCHAR(255);"),
-        ("payment_method", "ALTER TABLE trips ADD COLUMN IF NOT EXISTS payment_method VARCHAR(50) DEFAULT 'cash';"),
-        ("driver_earnings", "ALTER TABLE trips ADD COLUMN IF NOT EXISTS driver_earnings FLOAT;"),
-        ("driver_credits_used", "ALTER TABLE driver_credits ADD COLUMN IF NOT EXISTS used_commission_cop FLOAT DEFAULT 0.0;"),
-        ("driver_credits_deadline", "ALTER TABLE driver_credits ADD COLUMN IF NOT EXISTS deadline_started_at TIMESTAMP NULL;")
-    ]
-    for col, query in migrations:
-        try:
-            db.execute(text(query))
-            db.commit()
-            results[col] = "migrated"
-        except Exception as e:
-            db.rollback()
-            try:
-                clean_q = query.replace("IF NOT EXISTS ", "")
-                db.execute(text(clean_q))
-                db.commit()
-                results[col] = "migrated_fallback"
-            except Exception as e2:
-                db.rollback()
-                results[col] = f"handled: {str(e2)[:60]}"
-
-    return {"status": "finished", "results": results}
 
 
 @router.post("/vehicle", response_model=VehicleResponse, status_code=status.HTTP_201_CREATED)

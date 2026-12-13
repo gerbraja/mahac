@@ -25,11 +25,6 @@ from backend.utils.email_service import send_order_invoice_email
 
 router = APIRouter(prefix="/api/orders", tags=["Orders"])
 
-
-@router.get("/ping-delete")
-def ping_delete():
-    return {"message": "pong-delete - CODE IS UPDATED"}
-
 consecutive_checkout_errors = 0
 
 

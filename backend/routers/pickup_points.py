@@ -1,98 +1,13 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
-from sqlalchemy import inspect, text
 from typing import List, Optional
 
-from backend.database.connection import get_db, engine, Base
+from backend.database.connection import get_db
 from backend.database.models.pickup_point import PickupPoint
 from backend.schemas.pickup_point import PickupPointCreate, PickupPointUpdate, PickupPointOut
 from backend.utils.auth import get_current_user
 
 router = APIRouter(prefix="/api/pickup-points", tags=["Pickup Points"])
-
-# MIGRATION: Add missing columns to pickup_points table
-@router.get("/migrate")
-def migrate_pickup_table(db: Session = Depends(get_db), current_user = Depends(get_current_user)):
-    """Migration endpoint: adds missing columns (country, active) to pickup_points table."""
-    if not getattr(current_user, "is_admin", False):
-        raise HTTPException(status_code=403, detail="Not authorized")
-    results = []
-    try:
-        inspector = inspect(engine)
-        columns = [col['name'] for col in inspector.get_columns("pickup_points")]
-        
-        # Add 'country' column if missing
-        if 'country' not in columns:
-            try:
-                db.execute(text("ALTER TABLE pickup_points ADD COLUMN country VARCHAR(100) DEFAULT 'Colombia'"))
-                db.execute(text("UPDATE pickup_points SET country = 'Colombia' WHERE country IS NULL"))
-                db.commit()
-                results.append("✅ Columna 'country' añadida exitosamente")
-            except Exception as e:
-                db.rollback()
-                results.append(f"⚠️ country: {str(e)}")
-        else:
-            results.append("✓ Columna 'country' ya existe")
-
-        # Add 'active' column if missing
-        if 'active' not in columns:
-            try:
-                db.execute(text("ALTER TABLE pickup_points ADD COLUMN active BOOLEAN DEFAULT TRUE"))
-                db.execute(text("UPDATE pickup_points SET active = TRUE WHERE active IS NULL"))
-                db.commit()
-                results.append("✅ Columna 'active' añadida exitosamente")
-            except Exception as e:
-                db.rollback()
-                results.append(f"⚠️ active: {str(e)}")
-        else:
-            # Fix NULL active values
-            db.execute(text("UPDATE pickup_points SET active = TRUE WHERE active IS NULL"))
-            db.commit()
-            results.append("✓ Columna 'active' ya existe, NULLs corregidos")
-
-        # Final column state
-        updated_columns = [col['name'] for col in inspect(engine).get_columns("pickup_points")]
-        return {
-            "status": "OK",
-            "results": results,
-            "columns_now": updated_columns,
-        }
-    except Exception as e:
-        return {"status": "ERROR", "error": str(e), "results": results}
-
-# DIAGNOSTIC: Check table health and fix active=NULL rows
-@router.get("/check")
-def check_pickup_table(db: Session = Depends(get_db), current_user = Depends(get_current_user)):
-    """Diagnostic endpoint: runs migration first, then verifies the pickup_points table."""
-    if not getattr(current_user, "is_admin", False):
-        raise HTTPException(status_code=403, detail="Not authorized")
-    try:
-        inspector = inspect(engine)
-        tables = inspector.get_table_names()
-        table_exists = "pickup_points" in tables
-
-        if not table_exists:
-            Base.metadata.create_all(bind=engine)
-            tables_after = inspect(engine).get_table_names()
-            created = "pickup_points" in tables_after
-            return {
-                "status": "CREATED" if created else "FAILED",
-                "message": "Tabla no existía, se intentó crear automáticamente.",
-                "created": created,
-            }
-
-        columns = [col['name'] for col in inspector.get_columns("pickup_points")]
-        missing = [c for c in ['id', 'name', 'address', 'city', 'country', 'active'] if c not in columns]
-        
-        return {
-            "status": "NEEDS_MIGRATION" if missing else "OK",
-            "table_exists": True,
-            "columns": columns,
-            "missing_columns": missing,
-            "message": f"Faltan columnas: {missing}. Visita /api/pickup-points/migrate para corregir." if missing else "Todo OK",
-        }
-    except Exception as e:
-        return {"status": "ERROR", "error": str(e)}
 
 
 # PUBLIC: List active points

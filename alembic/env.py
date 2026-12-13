@@ -9,7 +9,7 @@ REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from sqlalchemy import engine_from_config, pool
+from sqlalchemy import engine_from_config, pool, text as sa_text
 from alembic import context
 
 # this is the Alembic Config object, which provides
@@ -62,6 +62,22 @@ def run_migrations_online():
     )
 
     with connectable.connect() as connection:
+        # Ensure alembic_version supports revision IDs longer than 32 chars (e.g. 0011_auth_sessions_and_token_version)
+        with connection.begin():
+            connection.execute(
+                sa_text(
+                    "CREATE TABLE IF NOT EXISTS alembic_version ("
+                    "version_num VARCHAR(64) NOT NULL, "
+                    "CONSTRAINT alembic_version_pkc PRIMARY KEY (version_num))"
+                )
+            )
+            if connection.dialect.name == "postgresql":
+                connection.execute(
+                    sa_text(
+                        "ALTER TABLE alembic_version ALTER COLUMN version_num TYPE VARCHAR(64)"
+                    )
+                )
+
         context.configure(connection=connection, target_metadata=target_metadata)
 
         with context.begin_transaction():
