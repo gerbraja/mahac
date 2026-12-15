@@ -4,7 +4,7 @@ import {
   scrubSensitiveUrl,
   scrubSentryBreadcrumb,
   scrubSentryEvent,
-} from "../src/utils/sentryScrub.js";
+} from "../src/utils/sentryScrub.mjs";
 
 assert.equal(parseSampleRate("0.35", 0.1), 0.35);
 assert.equal(parseSampleRate("4", 0.1), 1);

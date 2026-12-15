@@ -6,7 +6,7 @@ import {
   scrubSensitiveValue,
   scrubSentryBreadcrumb,
   scrubSentryEvent,
-} from "./sentryScrub";
+} from "./sentryScrub.mjs";
 
 const SENTRY_DSN = (import.meta.env.VITE_SENTRY_DSN || "").trim();
 const SENTRY_ENV = (
