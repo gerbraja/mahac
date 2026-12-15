@@ -73,8 +73,18 @@ steps:
   - name: 'node:18-slim'
     id: 'frontend-build'
     waitFor: ['frontend-verify']
-    entrypoint: npm
-    args: ['run', 'build']
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        set -euo pipefail
+        case "$${VITE_API_BASE}" in
+          http://localhost*|http://127.0.0.1*|https://localhost*|https://127.0.0.1*|"")
+            echo "ERROR: Invalid production VITE_API_BASE=$${VITE_API_BASE}" >&2
+            exit 1
+            ;;
+        esac
+        npm run build
     dir: 'frontend'
     env:
       - 'VITE_API_BASE=${_VITE_API_BASE}'
@@ -173,7 +183,7 @@ steps:
   # 12. Post-Deploy Live Smoke Check
   - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
     id: 'smoke-check'
-    waitFor: ['deploy-backend', 'deploy-frontend-cloudrun']
+    waitFor: ['deploy-backend', 'deploy-frontend-cloudrun', 'deploy-frontend-gcs']
     entrypoint: 'bash'
     args:
       - '-c'

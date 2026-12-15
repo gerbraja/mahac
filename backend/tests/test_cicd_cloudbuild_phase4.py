@@ -74,6 +74,11 @@ def test_cloudbuild_yaml_full_pipeline_dag_and_artifact_registry():
     assert "no-cache, no-store, must-revalidate" in gcs_script
     assert "public, max-age=31536000, immutable" in gcs_script
 
+    fe_build_script = "\n".join(steps_by_id["frontend-build"]["args"])
+    assert "http://localhost*" in fe_build_script
+    assert "npm run build" in fe_build_script
+    assert "deploy-frontend-gcs" in steps_by_id["smoke-check"]["waitFor"]
+
     subs = cb_data.get("substitutions", {})
     assert subs.get("_VITE_SENTRY_DSN") == ""
     assert subs.get("_REGION") == "us-central1"
