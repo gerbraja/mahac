@@ -42,6 +42,10 @@ if IS_PYDANTIC_V2:
             kwargs.setdefault("max_length", max_items)
         return Field(*args, **kwargs)
 
+    def pattern_field(*args: Any, pattern: str, **kwargs: Any) -> Any:
+        """Create a string Field with regex validation compatible across Pydantic v1 and v2."""
+        return Field(*args, pattern=pattern, **kwargs)
+
     def model_to_dict(model: BaseModel, **kwargs: Any) -> Dict[str, Any]:
         """Serialize a Pydantic model using v2 model_dump()."""
         return model.model_dump(**kwargs)
@@ -77,6 +81,10 @@ else:  # pragma: no cover - active on Python 3.10 / Pydantic v1 runtime
         if max_items is not None:
             kwargs.setdefault("max_items", max_items)
         return Field(*args, **kwargs)
+
+    def pattern_field(*args: Any, pattern: str, **kwargs: Any) -> Any:
+        """Create a string Field with regex validation compatible across Pydantic v1 and v2."""
+        return Field(*args, regex=pattern, **kwargs)
 
     def model_to_dict(model: BaseModel, **kwargs: Any) -> Dict[str, Any]:
         """Serialize a Pydantic model using v1 dict()."""

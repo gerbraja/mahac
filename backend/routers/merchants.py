@@ -529,93 +529,12 @@ def update_user_merchant(
 from backend.database.models.merchant_product import MerchantProduct
 from backend.database.models.merchant_order import MerchantOrder, MerchantOrderItem, MerchantOrderStatus
 
-class StoreConfigUpdate(BaseModel):
-    is_virtual_store: bool
-    store_slug: Optional[str] = None
-    logo_url: Optional[str] = None
-    banner_url: Optional[str] = None
-    store_description: Optional[str] = None
-    payment_instructions: Optional[str] = None
-
-@router.put("/my-store/config")
-def update_store_config(data: StoreConfigUpdate, current_merchant: Merchant = Depends(get_current_merchant), db: Session = Depends(get_db)):
-    if data.store_slug:
-        # Check uniqueness
-        existing = db.query(Merchant).filter(Merchant.store_slug == data.store_slug, Merchant.id != current_merchant.id).first()
-        if existing:
-            raise HTTPException(status_code=400, detail="Este nombre de tienda ya está en uso.")
-        current_merchant.store_slug = data.store_slug
-        
-    current_merchant.is_virtual_store = data.is_virtual_store
-    if data.logo_url is not None: current_merchant.logo_url = data.logo_url
-    if data.banner_url is not None: current_merchant.banner_url = data.banner_url
-    if data.store_description is not None: current_merchant.store_description = data.store_description
-    if data.payment_instructions is not None: current_merchant.payment_instructions = data.payment_instructions
-    
-    db.commit()
-    return {"message": "Configuración actualizada exitosamente."}
-
-@router.get("/my-products")
-def get_my_products(current_merchant: Merchant = Depends(get_current_merchant), db: Session = Depends(get_db)):
-    products = db.query(MerchantProduct).filter(MerchantProduct.merchant_id == current_merchant.id).all()
-    return products
-
-class MerchantProductCreate(BaseModel):
-    name: str
-    description: Optional[str] = None
-    price_cop: float
-    stock: int = 0
-    image_url: Optional[str] = None
-
-@router.post("/my-products")
-def create_my_product(data: MerchantProductCreate, current_merchant: Merchant = Depends(get_current_merchant), db: Session = Depends(get_db)):
-    new_product = MerchantProduct(
-        merchant_id=current_merchant.id,
-        name=data.name,
-        description=data.description,
-        price_cop=data.price_cop,
-        stock=data.stock,
-        image_url=data.image_url
-    )
-    db.add(new_product)
-    db.commit()
-    db.refresh(new_product)
-    return new_product
-
-@router.put("/my-products/{product_id}")
-def update_my_product(product_id: int, data: MerchantProductCreate, current_merchant: Merchant = Depends(get_current_merchant), db: Session = Depends(get_db)):
-    prod = db.query(MerchantProduct).filter(MerchantProduct.id == product_id, MerchantProduct.merchant_id == current_merchant.id).first()
-    if not prod:
-        raise HTTPException(status_code=404, detail="Producto no encontrado.")
-        
-    prod.name = data.name
-    prod.description = data.description
-    prod.price_cop = data.price_cop
-    prod.stock = data.stock
-    if data.image_url:
-        prod.image_url = data.image_url
-        
-    db.commit()
-    return prod
-
-@router.delete("/my-products/{product_id}")
-def delete_my_product(product_id: int, current_merchant: Merchant = Depends(get_current_merchant), db: Session = Depends(get_db)):
-    prod = db.query(MerchantProduct).filter(MerchantProduct.id == product_id, MerchantProduct.merchant_id == current_merchant.id).first()
-
-
-# ==========================================
-# MERCHANT VIRTUAL STORE MANAGEMENT ENDPOINTS
-# ==========================================
-
-from backend.database.models.merchant_product import MerchantProduct
-from backend.database.models.merchant_order import MerchantOrder, MerchantOrderItem, MerchantOrderStatus
-
 from pydantic import BaseModel, Field
-from backend.utils.pydantic_compat import compat_validator
+from backend.utils.pydantic_compat import compat_validator, pattern_field
 
 class StoreConfigUpdate(BaseModel):
     is_virtual_store: bool
-    store_slug: Optional[str] = Field(default=None, pattern=r"^[a-z0-9-]+$")
+    store_slug: Optional[str] = pattern_field(default=None, pattern=r"^[a-z0-9-]+$")
     logo_url: Optional[str] = None
     banner_url: Optional[str] = None
     store_description: Optional[str] = None

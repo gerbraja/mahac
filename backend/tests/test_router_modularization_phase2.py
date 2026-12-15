@@ -1,3 +1,4 @@
+import json
 import os
 import warnings
 from datetime import datetime, timedelta
@@ -179,6 +180,25 @@ def test_admin_openapi_has_no_duplicate_operation_id_warnings():
         and ("admin.py" in str(w.message) or "admin_modules" in str(w.message))
     ]
     assert admin_dups == []
+
+    seen_routes = {}
+    dup_routes = []
+    for route in app.routes:
+        if not hasattr(route, "methods"):
+            continue
+        for method in route.methods:
+            if method == "HEAD":
+                continue
+            key = (method, route.path)
+            if key in seen_routes:
+                dup_routes.append((key, seen_routes[key], route.endpoint.__name__))
+            else:
+                seen_routes[key] = route.endpoint.__name__
+    assert dup_routes == [], f"Duplicate (method, path) routes registered: {dup_routes}"
+
+    schema_text = json.dumps(schema)
+    assert "MerchantProductCreate" in schema_text
+    assert "StoreConfigUpdate" in schema_text
 
 
 def test_backward_compatible_router_facade_exports():

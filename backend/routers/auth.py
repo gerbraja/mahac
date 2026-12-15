@@ -28,7 +28,7 @@ from ..utils.websocket_manager import manager
 from ..database.models.honor_rank import HonorRank, UserHonor
 from ..utils.email_service import send_welcome_email
 from ..utils.logging_config import mask_email
-from ..utils.pydantic_compat import compat_validator
+from ..utils.pydantic_compat import compat_validator, pattern_field
 from ..utils.rate_limit import limiter
 from passlib.context import CryptContext
 from ..utils.email_service import send_password_reset_email
@@ -74,8 +74,8 @@ class RegisterData(BaseModel):
     first_name: str = Field(..., max_length=18)
     last_name: str = Field(..., max_length=18)
     name: Optional[str] = None  # Campo heredado (se auto-construye si no se envía)
-    email: str = Field(..., pattern=r"^[\w\.-]+@[\w\.-]+\.\w+$")
-    username: str = Field(..., max_length=14, pattern=r"^[a-zA-Z0-9_]+$")
+    email: str = pattern_field(..., pattern=r"^[\w\.-]+@[\w\.-]+\.\w+$")
+    username: str = pattern_field(..., max_length=14, pattern=r"^[a-zA-Z0-9_]+$")
     password: str
     confirm_password: str
     referral_code: str
