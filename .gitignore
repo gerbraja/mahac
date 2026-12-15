@@ -21,3 +21,7 @@ frontend/public/documentos/presentacion_negocio_tei.pdf
 
 **/firebase-key.json
 *service-account*.json
+
+# Generated Geo Assets (built at prebuild/pretest)
+frontend/public/geo/
+frontend/src/data/compactCountriesStates.mjs

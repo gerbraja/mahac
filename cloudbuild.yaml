@@ -179,6 +179,9 @@ steps:
           gcloud storage objects update "gs://${_FRONTEND_BUCKET}/sw.js" --cache-control="no-cache, no-store, must-revalidate"
         fi
         gcloud storage objects update "gs://${_FRONTEND_BUCKET}/assets/**" --cache-control="public, max-age=31536000, immutable"
+        if [ -d "frontend/dist/geo" ]; then
+          gcloud storage objects update "gs://${_FRONTEND_BUCKET}/geo/**" --cache-control="public, max-age=86400"
+        fi
 
   # 12. Post-Deploy Live Smoke Check
   - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'

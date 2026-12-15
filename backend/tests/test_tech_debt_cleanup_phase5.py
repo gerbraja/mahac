@@ -1,6 +1,8 @@
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -174,3 +176,46 @@ def test_cleanup_legacy_cloud_run_script_dry_run_and_active_protection():
     assert proc.returncode == 0
     assert "DRY RUN OK" in proc.stdout
     assert "Protected active services" in proc.stdout
+
+
+def test_frontend_geo_city_chunk_split_and_no_monolithic_city_import():
+    offenders = []
+    for path in sorted(FRONTEND_SRC.rglob("*")):
+        if path.suffix in (".js", ".jsx", ".mjs"):
+            txt = path.read_text(encoding="utf-8", errors="replace")
+            if "country-state-city" in txt:
+                offenders.append(str(path.relative_to(REPO_ROOT)))
+    assert offenders == [], f"Legacy monolithic country-state-city imports found: {offenders}"
+
+    frontend_dir = REPO_ROOT / "frontend"
+    nginx_conf = (frontend_dir / "nginx.conf").read_text(encoding="utf-8")
+    assert "location /geo/" in nginx_conf
+    assert "gzip on;" in nginx_conf
+
+    cb_text = (REPO_ROOT / "cloudbuild.yaml").read_text(encoding="utf-8")
+    assert "/geo/**" in cb_text
+
+    node_bin = shutil.which("node")
+    if not node_bin and os.getenv("CI_SKIP_NODE_SUBPROCESS", "").lower() == "true":
+        return
+    assert node_bin, "Node.js binary is required to verify frontend geo split"
+
+    build_proc = subprocess.run(
+        [node_bin, "scripts/build_geo_assets.mjs"],
+        cwd=str(frontend_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert build_proc.returncode == 0, f"build_geo_assets failed: {build_proc.stderr}\n{build_proc.stdout}"
+    assert "GEO_ASSETS_OK" in build_proc.stdout
+
+    test_proc = subprocess.run(
+        [node_bin, "scripts/test_geo_data.mjs"],
+        cwd=str(frontend_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert test_proc.returncode == 0, f"test_geo_data failed: {test_proc.stderr}\n{test_proc.stdout}"
+    assert "FRONTEND_GEO_SPLIT_OK" in test_proc.stdout

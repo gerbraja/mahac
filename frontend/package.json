@@ -4,10 +4,15 @@
   "private": true,
   "scripts": {
     "dev": "vite",
+    "predev": "node scripts/build_geo_assets.mjs",
     "build": "vite build",
+    "prebuild": "node scripts/build_geo_assets.mjs",
     "preview": "vite preview",
     "test": "node scripts/test_sentry_scrub.mjs",
-    "test:sentry": "node scripts/test_sentry_scrub.mjs"
+    "pretest": "node scripts/build_geo_assets.mjs",
+    "posttest": "node scripts/test_geo_data.mjs",
+    "test:sentry": "node scripts/test_sentry_scrub.mjs",
+    "test:geo": "node scripts/build_geo_assets.mjs && node scripts/test_geo_data.mjs"
   },
   "dependencies": {
     "@react-google-maps/api": "^2.20.8",
