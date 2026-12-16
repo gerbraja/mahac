@@ -5,7 +5,13 @@ from typing import List, Dict
 from backend.database.connection import get_db
 from backend.utils.auth import get_current_user
 from backend.database.models.user import User
-from backend.services.promotion_service import get_promotion_details, sync_travel_bonuses
+from backend.services.promotion_service import (
+    PROMO_END,
+    PROMO_PERIOD_LABEL,
+    PROMO_START,
+    get_promotion_details,
+    sync_travel_bonuses,
+)
 
 router = APIRouter(prefix="/api/promotions", tags=["Promotions"])
 
@@ -96,7 +102,10 @@ def get_admin_travel_qualifiers(
                 
         return {
             "total_qualifiers": len(qualifiers),
-            "qualifiers": qualifiers
+            "qualifiers": qualifiers,
+            "promo_start": PROMO_START.isoformat(),
+            "promo_end": PROMO_END.isoformat(),
+            "period_label": PROMO_PERIOD_LABEL,
         }
     except Exception as e:
         raise HTTPException(

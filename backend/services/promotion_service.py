@@ -9,9 +9,11 @@ from backend.database.models.order import Order
 from backend.database.models.order_item import OrderItem
 from backend.database.models.special_bonuses import SpecialBonus, TravelBonus, BonusType, BonusStatus
 
-# PERIODO DE LA CAMPAÑA DE VIAJES
-PROMO_START = datetime(2026, 9, 4, 0, 0, 0)
-PROMO_END = datetime(2026, 12, 3, 23, 59, 59)
+# PERIODO DE LA CAMPAÑA DE VIAJES (2.º Periodo: 4 de Diciembre de 2026 al 3 de Marzo de 2027)
+PROMO_START = datetime(2026, 12, 4, 0, 0, 0)
+PROMO_END = datetime(2027, 3, 3, 23, 59, 59)
+PROMO_PERIOD_LABEL = "4 de Diciembre de 2026 al 3 de Marzo de 2027"
+PROMO_AWARDED_FOR = "Campaña Viajes Dic 2026 - Mar 2027"
 
 
 def has_activation_or_upgrade_in_period(db: Session, user_id: int) -> bool:
@@ -66,7 +68,10 @@ def get_promotion_details(db: Session, user_id: int, memo: Dict[int, Dict] = Non
             "international_won": 0,
             "national_legs": 0,
             "international_legs": 0,
-            "directs_details": []
+            "directs_details": [],
+            "promo_start": PROMO_START.isoformat(),
+            "promo_end": PROMO_END.isoformat(),
+            "period_label": PROMO_PERIOD_LABEL,
         }
         memo[user_id] = res
         return res
@@ -165,7 +170,10 @@ def get_promotion_details(db: Session, user_id: int, memo: Dict[int, Dict] = Non
         "international_won": international_won,
         "national_legs": national_legs,
         "international_legs": international_legs,
-        "directs_details": directs_details
+        "directs_details": directs_details,
+        "promo_start": PROMO_START.isoformat(),
+        "promo_end": PROMO_END.isoformat(),
+        "period_label": PROMO_PERIOD_LABEL,
     }
     memo[user_id] = res
     return res
@@ -193,7 +201,7 @@ def sync_travel_bonuses(db: Session, user_id: int, promo_status: Dict) -> Tuple[
             bonus_value=1.0,
             status=BonusStatus.ACTIVE,
             description="Bono de Viaje Nacional (San Andrés o Santa Marta) ganado en Campaña",
-            awarded_for="Campaña Viajes Sep-Nov 2026"
+            awarded_for=PROMO_AWARDED_FOR
         )
         db.add(sb)
         db.flush()
@@ -226,7 +234,7 @@ def sync_travel_bonuses(db: Session, user_id: int, promo_status: Dict) -> Tuple[
             bonus_value=1.0,
             status=BonusStatus.ACTIVE,
             description="Bono de Viaje Internacional (Punta Cana) ganado en Campaña",
-            awarded_for="Campaña Viajes Sep-Nov 2026"
+            awarded_for=PROMO_AWARDED_FOR
         )
         db.add(sb)
         db.flush()

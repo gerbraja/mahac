@@ -17,7 +17,7 @@ Your work is strictly limited to files related to promotions and travel incentiv
 - Frontend components: Dashboard promotions widgets and Admin promotions list.
 
 ## Rules and Guidelines
-1. **Promo Timeframe**: The campaign runs strictly from Sept 4 to Nov 3 (2 months). Ensure timestamps are queried correctly using timezone-aware objects or UTC dates.
+1. **Promo Timeframe**: The campaign runs from Dec 4, 2026 to Mar 3, 2027 (2nd qualification period). Ensure timestamps are queried correctly using timezone-aware objects or UTC dates.
 2. **Recursive Traversal with Separation**: The downline volume checks must traverse the unilevel tree but strictly exclude any subtree led by a downline user who already qualifies for the trip themselves. This is a critical business rule.
 3. **Capping**: Limit the number of qualified trips to a maximum of 2 trips per user per category (National / International).
 4. **Validation**: Always run the unit tests (`pytest backend/tests/test_promotion_service.py`) after making changes to verify that the recursive exclusion and limits work perfectly.

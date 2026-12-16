@@ -16,7 +16,9 @@ from backend.database.models.activation import ActivationLog
 from backend.database.models.special_bonuses import SpecialBonus, TravelBonus
 from backend.database.models.user import User
 from backend.services.promotion_service import (
+    PROMO_AWARDED_FOR,
     PROMO_END,
+    PROMO_PERIOD_LABEL,
     PROMO_START,
     get_promotion_details,
     sync_travel_bonuses,
@@ -38,6 +40,22 @@ def session():
     finally:
         db.close()
         Base.metadata.drop_all(bind=engine)
+
+
+def test_second_qualification_period_dates_and_metadata(session: Session):
+    assert PROMO_START == datetime(2026, 12, 4, 0, 0, 0)
+    assert PROMO_END == datetime(2027, 3, 3, 23, 59, 59)
+
+    inactive = User(id=101, name="Inactivo", status="active", package_level=0, has_package=False)
+    eligible = User(id=102, name="Elegible", status="active", package_level=4, has_package=True)
+    session.add_all([inactive, eligible])
+    session.commit()
+
+    for uid in (inactive.id, eligible.id):
+        status = get_promotion_details(session, uid)
+        assert status["promo_start"] == "2026-12-04T00:00:00"
+        assert status["promo_end"] == "2027-03-03T23:59:59"
+        assert status["period_label"] == PROMO_PERIOD_LABEL == "4 de Diciembre de 2026 al 3 de Marzo de 2027"
 
 
 def test_qualifier_is_not_eligible_without_package(session: Session):
@@ -78,7 +96,7 @@ def test_travel_promotion_national_1_trip_success(session: Session):
     session.flush()
 
     # Registrar activaciones en el periodo para los directos
-    promo_middle_date = datetime(2026, 9, 15)
+    promo_middle_date = datetime(2027, 1, 15)
     assert PROMO_START <= promo_middle_date <= PROMO_END
     session.add_all([
         ActivationLog(user_id=2, package_amount=499700.0, processed_at=promo_middle_date),
@@ -129,6 +147,9 @@ def test_travel_promotion_national_1_trip_success(session: Session):
     db_bonuses = session.query(TravelBonus).filter(TravelBonus.user_id == qualifier.id).all()
     assert len(db_bonuses) == 1
     assert db_bonuses[0].destination_category == "Nacional"
+    db_special = session.query(SpecialBonus).filter(SpecialBonus.user_id == qualifier.id).first()
+    assert db_special is not None
+    assert db_special.awarded_for == PROMO_AWARDED_FOR
 
 
 def test_travel_promotion_exclusion_rule(session: Session):
@@ -140,7 +161,7 @@ def test_travel_promotion_exclusion_rule(session: Session):
     direct1 = User(id=2, name="Directo 1", referred_by_id=1, status="active", package_level=4, has_package=True)
     session.add(direct1)
     session.flush()
-    session.add(ActivationLog(user_id=2, package_amount=499700.0, processed_at=datetime(2026, 9, 15)))
+    session.add(ActivationLog(user_id=2, package_amount=499700.0, processed_at=datetime(2027, 1, 15)))
 
     # Directo 1 (id=2) crea su propia estructura 3x3 para ganar 1 viaje nacional:
     # 3 directos suyos (id: 3, 4, 5) calificados con paquete >= 4
@@ -151,9 +172,9 @@ def test_travel_promotion_exclusion_rule(session: Session):
     ])
     session.flush()
     session.add_all([
-        ActivationLog(user_id=3, package_amount=499700.0, processed_at=datetime(2026, 9, 15)),
-        ActivationLog(user_id=4, package_amount=499700.0, processed_at=datetime(2026, 9, 15)),
-        ActivationLog(user_id=5, package_amount=499700.0, processed_at=datetime(2026, 9, 15)),
+        ActivationLog(user_id=3, package_amount=499700.0, processed_at=datetime(2027, 1, 15)),
+        ActivationLog(user_id=4, package_amount=499700.0, processed_at=datetime(2027, 1, 15)),
+        ActivationLog(user_id=5, package_amount=499700.0, processed_at=datetime(2027, 1, 15)),
     ])
 
     # Y cada uno de ellos (3, 4, 5) tiene 3 indirectos (id: 6 a 14) calificados
@@ -175,7 +196,7 @@ def test_travel_promotion_exclusion_rule(session: Session):
                 ActivationLog(
                     user_id=ind_id,
                     package_amount=499700.0,
-                    processed_at=datetime(2026, 9, 15),
+                    processed_at=datetime(2027, 1, 15),
                 )
             )
             ind_id += 1

@@ -99,7 +99,7 @@ export default function AdminPromotions() {
                     <span>✈️</span> Campaña de Viajes: Panel de Ganadores
                 </h1>
                 <p className="text-gray-600">
-                    Administra y audita a los calificados para los viajes nacionales e internacionales (Sep 4 - Nov 3).
+                    Administra y audita a los calificados para los viajes nacionales e internacionales ({data.period_label || '4 de Diciembre de 2026 al 3 de Marzo de 2027'}).
                 </p>
             </div>
 
