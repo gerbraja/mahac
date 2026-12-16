@@ -9,6 +9,7 @@ class MerchantStatus(str, enum.Enum):
     active = "active"
     inactive = "inactive"
     pending = "pending"
+    suspended = "suspended"
 
 class Merchant(Base):
     __tablename__ = "merchants"

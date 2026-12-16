@@ -9,7 +9,7 @@ import os
 import hmac
 
 from backend.database.connection import get_db
-from backend.database.models.merchant import Merchant
+from backend.database.models.merchant import Merchant, MerchantStatus
 from backend.database.models.merchant_order import MerchantOrder, MerchantOrderStatus
 from backend.database.models.user import User
 from backend.services.exchange_rate_service import ExchangeRateService
@@ -121,7 +121,7 @@ def rate_order(order_id: int, data: RateMerchantRequest, db: Session = Depends(g
         ).scalar() or 0
         
         if bad_ratings_count + 1 >= 3:
-            merchant.status = "suspended"
+            merchant.status = MerchantStatus.suspended
             
     elif data.rating == 4:
         from datetime import timedelta
@@ -248,15 +248,15 @@ def cron_release_escrow(
                         virtual_tx = PhysicalTransaction(
                             user_id=order.user_id,
                             merchant_id=order.merchant_id,
-                            sale_amount=order.total_amount_cop,
-                            commission_amount=commission_cop,
+                            sale_amount=float(to_decimal(order.total_amount_cop)),
+                            commission_amount=float(commission_cop_dec),
                             status='pending_merchant_payment'
                         )
                         db.add(virtual_tx)
                         db.flush()
                         distribute_physical_commissions(db, virtual_tx)
-                    except Exception as e:
-                        print(f"Error distributing MLM for order {order.id}: {e}")
+                    except Exception:
+                        logger.exception("Error distributing MLM for order %s", order.id)
         
         order.status = MerchantOrderStatus.delivered
         released_count += 1

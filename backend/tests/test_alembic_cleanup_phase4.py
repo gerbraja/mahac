@@ -18,6 +18,9 @@ from sqlalchemy.pool import StaticPool
 
 from backend.database import schema_patches
 from backend.database.connection import Base, get_db
+from backend.database.models.merchant import Merchant, MerchantStatus
+from backend.database.models.merchant_order import MerchantOrder, MerchantOrderStatus
+from backend.database.models.physical_transaction import PhysicalTransaction
 from backend.database.models.user import User
 from backend.main import app
 from backend.utils.auth import ALGORITHM, SECRET_KEY
@@ -241,11 +244,13 @@ def test_alembic_upgrade_0011_to_0012_with_wide_version_column(tmp_path):
     con = sqlite3.connect(str(db_file))
     try:
         version_rows = con.execute("SELECT version_num FROM alembic_version").fetchall()
-        assert version_rows == [("0012_async_task_jobs",)]
+        assert version_rows == [("0013_schema_alignment_merchant_orders",)]
         tbl = con.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='async_task_jobs'"
         ).fetchone()
         assert tbl is not None
+        mo_cols = {row[1] for row in con.execute("PRAGMA table_info(merchant_orders)").fetchall()}
+        assert "tracking_number" in mo_cols
     finally:
         con.close()
 
@@ -259,5 +264,106 @@ def test_alembic_prod_sync_script_dry_run():
         check=False,
     )
     assert proc.returncode == 0
-    assert "0012_async_task_jobs" in proc.stdout
+    assert "0013_schema_alignment_merchant_orders" in proc.stdout
     assert "tei-alembic-sync" in proc.stdout
+
+
+def test_cron_release_escrow_releases_order_and_records_physical_tx(monkeypatch):
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    TestingSession = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    Base.metadata.create_all(bind=engine)
+    db = TestingSession()
+
+    def override_get_db():
+        try:
+            yield db
+        finally:
+            pass
+
+    app.dependency_overrides[get_db] = override_get_db
+    monkeypatch.setenv("CRON_SECRET", "test-cron-secret-123")
+    try:
+        with TestClient(app) as client:
+            r_empty = client.post(
+                "/api/store/orders/cron/release-escrow",
+                headers={"x-cron-secret": "test-cron-secret-123"},
+            )
+            assert r_empty.status_code == 200, r_empty.text
+            assert "0 pedidos liberados" in r_empty.json()["message"]
+
+            buyer = User(
+                name="Escrow Buyer",
+                username="escrow_buyer",
+                email="escrow_buyer@example.com",
+                password="hashed_placeholder_password",
+                country="Colombia",
+                status="active",
+                package_level=1,
+            )
+            seller = User(
+                name="Escrow Seller",
+                username="escrow_seller",
+                email="escrow_seller@example.com",
+                password="hashed_placeholder_password",
+                country="Colombia",
+                status="active",
+                package_level=1,
+            )
+            db.add_all([buyer, seller])
+            db.commit()
+            db.refresh(buyer)
+            db.refresh(seller)
+
+            merchant = Merchant(
+                name="Tienda Escrow Test",
+                user_id=seller.id,
+                status=MerchantStatus.active,
+                is_virtual_store=True,
+                is_approved_virtual_store=True,
+            )
+            db.add(merchant)
+            db.commit()
+            db.refresh(merchant)
+
+            order = MerchantOrder(
+                user_id=buyer.id,
+                merchant_id=merchant.id,
+                payment_mode="escrow",
+                total_amount_cop=100000,
+                shipping_cost_cop=0,
+                commission_amount_cop=10000,
+                status=MerchantOrderStatus.delivered_pending_release,
+                release_at=utc_now() - timedelta(minutes=5),
+            )
+            db.add(order)
+            db.commit()
+            db.refresh(order)
+
+            r_release = client.post(
+                "/api/store/orders/cron/release-escrow",
+                headers={"x-cron-secret": "test-cron-secret-123"},
+            )
+            assert r_release.status_code == 200, r_release.text
+            assert "1 pedidos liberados" in r_release.json()["message"]
+
+            db.refresh(order)
+            assert order.status == MerchantOrderStatus.delivered
+
+            phys_tx = (
+                db.query(PhysicalTransaction)
+                .filter(
+                    PhysicalTransaction.user_id == buyer.id,
+                    PhysicalTransaction.merchant_id == merchant.id,
+                )
+                .first()
+            )
+            assert phys_tx is not None
+            assert float(phys_tx.commission_amount) == 10000.0
+    finally:
+        app.dependency_overrides.clear()
+        db.close()
+        Base.metadata.drop_all(bind=engine)

@@ -16,6 +16,7 @@ steps:
         python backend/scripts/alembic_prod_sync.py --dry-run
         python backend/scripts/setup_sentry.py --dry-run
         python backend/scripts/setup_cloud_build_trigger.py --dry-run
+        python backend/scripts/setup_cloud_monitoring_alerts.py --dry-run
 
   # 2. Build Hardened Backend Docker Image (Artifact Registry)
   - name: 'gcr.io/cloud-builders/docker'

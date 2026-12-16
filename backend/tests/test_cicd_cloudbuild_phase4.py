@@ -66,6 +66,7 @@ def test_cloudbuild_yaml_full_pipeline_dag_and_artifact_registry():
         "alembic_prod_sync.py --dry-run",
         "setup_sentry.py --dry-run",
         "setup_cloud_build_trigger.py --dry-run",
+        "setup_cloud_monitoring_alerts.py --dry-run",
     ):
         assert expected_check in backend_test_script
 
@@ -132,6 +133,7 @@ def test_github_actions_ci_workflow_valid_and_modernized():
         "alembic_prod_sync.py --dry-run",
         "setup_sentry.py --dry-run",
         "setup_cloud_build_trigger.py --dry-run",
+        "setup_cloud_monitoring_alerts.py --dry-run",
     ):
         assert expected_cmd in backend_cmds
 

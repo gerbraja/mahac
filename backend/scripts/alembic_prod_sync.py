@@ -14,8 +14,9 @@ import shutil
 import subprocess
 import tempfile
 import time
+import zlib
 
-TARGET_REVISION = "0012_async_task_jobs"
+TARGET_REVISION = "0013_schema_alignment_merchant_orders"
 PROJECT_ID = "tei-mlm-prod"
 REGION = "us-central1"
 JOB_NAME = "tei-alembic-sync"
@@ -28,6 +29,7 @@ SERVICE_ACCOUNT = "679747463414-compute@developer.gserviceaccount.com"
 INNER_SCRIPT = r'''
 import json
 import os
+import sys
 import psycopg2
 
 conn = psycopg2.connect(
@@ -39,6 +41,82 @@ conn = psycopg2.connect(
 conn.autocommit = False
 
 TARGET_REV = "__TARGET_REV__"
+
+PG_ENUM_VALUES = {
+    "merchantorderstatus": [
+        "escrow_funded",
+        "direct_cod_created",
+        "shipped",
+        "delivered_pending_rating",
+        "delivered_pending_release",
+        "delivered",
+        "disputed_bad_rating",
+        "disputed",
+        "cancelled_refunded",
+        "failed_delivery",
+    ],
+    "merchantstatus": [
+        "active",
+        "inactive",
+        "pending",
+        "suspended",
+    ],
+    "bonustype": [
+        "PRODUCT_PURCHASE",
+        "CAR_PURCHASE",
+        "APARTMENT_PURCHASE",
+        "TRAVEL",
+    ],
+    "bonusstatus": [
+        "PENDING",
+        "ACTIVE",
+        "USED",
+        "EXPIRED",
+    ],
+}
+
+# ALTER TYPE ... ADD VALUE cannot run cleanly inside a non-autocommit block across PG workflows
+conn.autocommit = True
+with conn.cursor() as cur:
+    cur.execute("SELECT typname FROM pg_type WHERE typtype = 'e'")
+    existing_pg_enums = {str(r[0]) for r in cur.fetchall()}
+    for enum_name, values in PG_ENUM_VALUES.items():
+        if enum_name in existing_pg_enums:
+            for val in values:
+                cur.execute(f"ALTER TYPE {enum_name} ADD VALUE IF NOT EXISTS '{val}'")
+conn.autocommit = False
+
+SCHEMA_ALIGNMENT_STATEMENTS = [
+    # merchant_orders (0013)
+    "ALTER TABLE merchant_orders ADD COLUMN IF NOT EXISTS tracking_number VARCHAR(255)",
+    "ALTER TABLE merchant_orders ADD COLUMN IF NOT EXISTS payment_mode VARCHAR(50) DEFAULT 'escrow'",
+    "ALTER TABLE merchant_orders ADD COLUMN IF NOT EXISTS guarantee_amount_cop NUMERIC(18, 4) DEFAULT 0",
+    "ALTER TABLE merchant_orders ADD COLUMN IF NOT EXISTS pending_cash_amount_cop NUMERIC(18, 4) DEFAULT 0",
+    "ALTER TABLE merchant_orders ADD COLUMN IF NOT EXISTS rating_reason VARCHAR(1000)",
+    "ALTER TABLE merchant_orders ADD COLUMN IF NOT EXISTS release_at TIMESTAMP",
+    "ALTER TABLE merchant_orders ADD COLUMN IF NOT EXISTS shipping_cost_cop NUMERIC(18, 4) DEFAULT 0",
+    "ALTER TABLE merchant_orders ADD COLUMN IF NOT EXISTS commission_amount_cop NUMERIC(18, 4) DEFAULT 0",
+    "ALTER TABLE merchant_orders ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP",
+    # merchants (0013)
+    "ALTER TABLE merchants ADD COLUMN IF NOT EXISTS is_virtual_store BOOLEAN DEFAULT FALSE",
+    "ALTER TABLE merchants ADD COLUMN IF NOT EXISTS is_approved_virtual_store BOOLEAN DEFAULT FALSE",
+    "ALTER TABLE merchants ADD COLUMN IF NOT EXISTS store_slug VARCHAR(255)",
+    "ALTER TABLE merchants ADD COLUMN IF NOT EXISTS logo_url VARCHAR(255)",
+    "ALTER TABLE merchants ADD COLUMN IF NOT EXISTS banner_url VARCHAR(255)",
+    "ALTER TABLE merchants ADD COLUMN IF NOT EXISTS store_description VARCHAR(1000)",
+    "ALTER TABLE merchants ADD COLUMN IF NOT EXISTS payment_instructions VARCHAR(2000)",
+    "ALTER TABLE merchants ADD COLUMN IF NOT EXISTS rating_avg DOUBLE PRECISION DEFAULT 0",
+    "ALTER TABLE merchants ADD COLUMN IF NOT EXISTS rating_count INTEGER DEFAULT 0",
+    "ALTER TABLE merchants ADD COLUMN IF NOT EXISTS customer_service_phone VARCHAR(50)",
+    "ALTER TABLE merchants ADD COLUMN IF NOT EXISTS terms_accepted BOOLEAN DEFAULT FALSE",
+    "ALTER TABLE merchants ADD COLUMN IF NOT EXISTS terms_accepted_at TIMESTAMP",
+    "ALTER TABLE merchants ADD COLUMN IF NOT EXISTS terms_accepted_ip VARCHAR(50)",
+    # pickup_points (0013)
+    "ALTER TABLE pickup_points ADD COLUMN IF NOT EXISTS country VARCHAR(100) DEFAULT 'Colombia'",
+    "ALTER TABLE pickup_points ADD COLUMN IF NOT EXISTS active BOOLEAN DEFAULT TRUE",
+    # products (0013)
+    "ALTER TABLE products ADD COLUMN IF NOT EXISTS direct_bonus_pv DOUBLE PRECISION DEFAULT 0",
+]
 
 with conn.cursor() as cur:
     # Ensure async_task_jobs + indexes exist (0012)
@@ -79,6 +157,16 @@ with conn.cursor() as cur:
         "CREATE INDEX IF NOT EXISTS ix_async_task_jobs_created_at ON async_task_jobs(created_at)"
     )
 
+    # Apply schema alignment statements only when target table already exists
+    cur.execute(
+        "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"
+    )
+    existing_tables = {str(r[0]) for r in cur.fetchall()}
+    for stmt in SCHEMA_ALIGNMENT_STATEMENTS:
+        target_tbl = stmt.split()[2]
+        if target_tbl in existing_tables:
+            cur.execute(stmt)
+
     # Create or widen alembic_version to VARCHAR(64) and stamp head
     cur.execute(
         """
@@ -108,15 +196,69 @@ with conn.cursor() as cur:
     )
     ver_len_row = cur.fetchone()
     checks = {}
-    for tbl in ("users", "refresh_tokens", "wallet_ledger_entries", "async_task_jobs"):
+    for tbl in ("users", "refresh_tokens", "wallet_ledger_entries", "async_task_jobs", "merchant_orders"):
         cur.execute("SELECT to_regclass(%s) IS NOT NULL", (f"public.{tbl}",))
         checks[tbl] = bool(cur.fetchone()[0])
+
+    cur.execute(
+        """
+        SELECT table_name, column_name
+        FROM information_schema.columns
+        WHERE table_schema = 'public'
+        """
+    )
+    db_cols_by_table = {}
+    for tbl_name, col_name in cur.fetchall():
+        db_cols_by_table.setdefault(str(tbl_name), set()).add(str(col_name))
+
+    cur.execute(
+        """
+        SELECT t.typname, e.enumlabel
+        FROM pg_type t
+        JOIN pg_enum e ON t.oid = e.enumtypid
+        ORDER BY t.typname, e.enumsortorder
+        """
+    )
+    pg_enum_labels = {}
+    for typname, enumlabel in cur.fetchall():
+        pg_enum_labels.setdefault(str(typname), []).append(str(enumlabel))
+
+missing_pg_enum_values = {}
+for enum_name, expected_vals in PG_ENUM_VALUES.items():
+    if enum_name in pg_enum_labels:
+        present = set(pg_enum_labels[enum_name])
+        missing_vals = [v for v in expected_vals if v not in present]
+        if missing_vals:
+            missing_pg_enum_values[enum_name] = missing_vals
+
+if "/app" not in sys.path:
+    sys.path.insert(0, "/app")
+os.environ.setdefault("TESTING", "true")
+os.environ.setdefault("RUN_STARTUP_DDL", "false")
+os.environ.setdefault("SECRET_KEY", "alembic_sync_schema_audit_secret_key_12345")
+
+import backend.main  # noqa: F401, E402
+from backend.database.connection import Base  # noqa: E402
+
+missing_orm_columns = {}
+for tbl_name, table_obj in sorted(Base.metadata.tables.items()):
+    if tbl_name not in db_cols_by_table:
+        missing_orm_columns[tbl_name] = ["__MISSING_TABLE__"]
+        continue
+    existing_cols = db_cols_by_table[tbl_name]
+    missing = sorted(col.name for col in table_obj.columns if col.name not in existing_cols)
+    if missing:
+        missing_orm_columns[tbl_name] = missing
 
 report = {
     "previous_alembic_versions": prev_versions,
     "stamped_alembic_versions": stamped,
     "alembic_version_max_length": int(ver_len_row[0]) if ver_len_row and ver_len_row[0] else None,
     "tables_verified": checks,
+    "merchant_orders_has_tracking_number": "tracking_number" in db_cols_by_table.get("merchant_orders", set()),
+    "missing_orm_columns": missing_orm_columns,
+    "pg_enum_labels": pg_enum_labels,
+    "missing_pg_enum_values": missing_pg_enum_values,
 }
 print("ALEMBIC_SYNC_REPORT_JSON:" + json.dumps(report, ensure_ascii=False))
 conn.close()
@@ -219,7 +361,7 @@ def main() -> int:
 
     image = _resolve_backend_image(gcloud, args.project, args.region)
     db_env = _fetch_db_env(gcloud, args.project, args.region)
-    b64_payload = base64.b64encode(INNER_SCRIPT.encode("utf-8")).decode("ascii")
+    b64_payload = base64.b64encode(zlib.compress(INNER_SCRIPT.encode("utf-8"), 9)).decode("ascii")
 
     subprocess.run(
         [
@@ -266,7 +408,7 @@ def main() -> int:
                 "--task-timeout=180s",
                 "--max-retries=0",
                 "--command=python",
-                f"--args=-c,import base64;exec(base64.b64decode('{b64_payload}'))",
+                f"--args=-c,import base64;import zlib;exec(zlib.decompress(base64.b64decode('{b64_payload}')))",
             ],
             check=True,
         )
